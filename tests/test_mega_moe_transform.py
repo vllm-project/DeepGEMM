@@ -118,7 +118,7 @@ def test_fp8_block_sf_layout():
     # The compact layout of `transform_weights_for_mega_moe`, read the way the SM90 kernel reads it (tile `j` takes word `j & 2` for
     # gate rows, `(j & 2) + 1` for up rows, `j & 3` for L2, of the box at `j & ~3`), gives every row the scale of its checkpoint block
     generator = torch.Generator().manual_seed(2)
-    mega = deep_gemm.mega
+    interleave_weights = deep_gemm.mega_moe.inference._interleave_weights
     def read_like_kernel(sf, n, is_l1):
         rows = torch.arange(n)
         tiles = rows // 128
@@ -131,9 +131,9 @@ def test_fp8_block_sf_layout():
             return w, torch.rand((num_groups, n // 128, k // 128), generator=generator) + 0.5
         l1, l2 = make(intermediate_hidden * 2, hidden), make(hidden, intermediate_hidden)
         (l1_w, l1_sf), (l2_w, l2_sf) = deep_gemm.transform_weights_for_mega_moe(l1, l2, arch_major=9)
-        assert torch.equal(l1_w.view(torch.uint8), mega._interleave_weights(l1[0]).view(torch.uint8))
+        assert torch.equal(l1_w.view(torch.uint8), interleave_weights(l1[0]).view(torch.uint8))
         assert torch.equal(l2_w.view(torch.uint8), l2[0].view(torch.uint8))
-        assert torch.equal(read_like_kernel(l1_sf, intermediate_hidden * 2, True), mega._interleave_weights(l1[1].repeat_interleave(128, dim=-2)))
+        assert torch.equal(read_like_kernel(l1_sf, intermediate_hidden * 2, True), interleave_weights(l1[1].repeat_interleave(128, dim=-2)))
         assert torch.equal(read_like_kernel(l2_sf, hidden, False), l2[1].repeat_interleave(128, dim=-2))
 
 
