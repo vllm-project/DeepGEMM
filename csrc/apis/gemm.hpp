@@ -268,7 +268,7 @@ static void m_grouped_fp8_fp4_gemm_nt_contiguous(const std::pair<torch::stable::
         DG_HOST_ASSERT(not is_mixed_fp4 or k % 128 == 0);
         sm120_m_grouped_fp8_fp4_gemm_contiguous_1d1d(a.first, sfa, b_data, sfb, d, grouped_layout,
                                                      num_groups, m, n, k, gran_k_a, gran_k_b, major_a, cute::UMMA::Major::K,
-                                                     compiled_dims, use_psum_layout, expected_m_for_psum_layout);
+                                                     compiled_dims, use_psum_layout, expected_m_for_psum_layout, ensure_zero_padding);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture or scaling factor types");
     }
