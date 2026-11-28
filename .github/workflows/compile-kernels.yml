@@ -1,0 +1,33 @@
+name: Kernel compile check
+
+on:
+  pull_request:
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile-kernels:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install nvcc
+        run: |
+          pip install nvidia-cuda-nvcc==13.0.88 nvidia-cuda-crt==13.0.88 nvidia-nvvm==13.0.88 \
+            nvidia-cuda-cccl==13.0.85 nvidia-cuda-runtime==13.0.96 nvidia-curand==10.4.0.35
+          echo "CUDA_HOME=$(python -c 'import nvidia; print(nvidia.__path__[0])')/cu13" >> "$GITHUB_ENV"
+
+      - name: Compile kernels
+        run: scripts/check_kernel_compile.sh
