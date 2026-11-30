@@ -48,7 +48,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     num_experts_per_rank = num_experts // num_ranks
     num_max_tokens_per_rank = args.num_max_tokens_per_rank
 
-    buffer = deep_gemm.get_symm_buffer_for_mega_moe_inference(
+    buffer = deep_gemm.get_symm_buffer_for_mega_moe(
         group, num_experts, num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden, mma_type='bf16xbf16', activation=args.activation)
 
@@ -65,7 +65,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                              dtype=torch.bfloat16, device='cuda') / hidden ** 0.5
     l2_weights = torch.randn((num_experts_per_rank, hidden, intermediate_hidden),
                              dtype=torch.bfloat16, device='cuda') / intermediate_hidden ** 0.5
-    native_l1, native_l2 = deep_gemm.transform_weights_for_mega_moe_inference(
+    native_l1, native_l2 = deep_gemm.transform_weights_for_mega_moe(
         l1_weights.clone(), l2_weights.clone(), activation=args.activation)
     trtllm_l1 = _to_trtllm_block_layout(l1_weights, is_l1=True)
     trtllm_l2 = _to_trtllm_block_layout(l2_weights, is_l1=False)
@@ -95,7 +95,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             buffer.topk_idx[:num_tokens].copy_(topk_idx)
             buffer.topk_weights[:num_tokens].copy_(topk_weights)
             y = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
-            deep_gemm.bf16_mega_moe_inference(y, l1, l2, buffer, weight_layout=layout, **activation_kwargs, **norm_kwargs)
+            deep_gemm.bf16_mega_moe(y, l1, l2, buffer, weight_layout=layout, **activation_kwargs, **norm_kwargs)
             outputs[layout] = y
 
         equal = torch.tensor([int(torch.equal(outputs['native'], outputs['trtllm']))], device='cuda')

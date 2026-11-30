@@ -36,7 +36,3 @@ static std::tuple<int, int> get_pull_config(const int& num_hidden_bytes) {
 }
 
 } // namespace deep_gemm::mega_moe
-
-// SM90 Mega MoE keeps the layout, scheduler and heuristics from before the inference rework,
-// which also define the MMA-kind helpers shared with `mega_moe_inference.hpp`
-#include "mega_moe_sm90.hpp"

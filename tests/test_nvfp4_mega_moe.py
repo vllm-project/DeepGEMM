@@ -334,6 +334,9 @@ def run(local_rank, local_world, args):
             source_paths += ('csrc/apis/nvfp4_mega_moe.hpp',
                              'csrc/jit_kernels/heuristics/nvfp4_mega_moe.hpp',
                              'deep_gemm/include/deep_gemm/layout/nvfp4_mega_moe.cuh',
+                             'deep_gemm/include/deep_gemm/scheduler/mega_moe/decode_shaped.cuh',
+                             'deep_gemm/include/deep_gemm/layout/trtllm_weights.cuh',
+                             'deep_gemm/include/deep_gemm/epilogue/post_expert_norm.cuh',
                              'deep_gemm/include/deep_gemm/ptx/nvfp4.cuh',
                              'deep_gemm/mega_moe/nvfp4.py', 'deep_gemm/utils/nvfp4.py')
         payload = {'config': vars(args), 'gpu': torch.cuda.get_device_name(), 'sm_count': torch.cuda.get_device_properties(0).multi_processor_count,
