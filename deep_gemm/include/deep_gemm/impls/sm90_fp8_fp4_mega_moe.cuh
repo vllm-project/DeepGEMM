@@ -410,7 +410,13 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         const uint32_t half_n = task_info.shape_n / 2, n_idx = n_block_idx * BLOCK_N, half_idx = n_idx >= half_n;
         const uint32_t half_n_idx = n_idx - half_idx * half_n, expert_idx = task_info.is_shared() ? 0 : task_info.local_expert_idx;
         if (kRoutedFP8 or task_info.is_shared()) {
-            tma::copy_nd<BLOCK_K, BLOCK_N, kSwizzleSharedBMode, shared_b_dtype_t, 4>(
+            // Give streamed weight tiles lower L2 priority for GLM-5.3-Flash EP8 decode.
+            constexpr bool kUseWeightEvictFirst = kRoutedFP8 and BLOCK_M == 16 and kNumSMs == 132 and kNumRanks == 8 and
+                                                 kHidden == 4096 and kIntermediateHidden == 2048 and
+                                                 kNumExperts == 288 and kNumSharedExperts == 1 and kNumTopk == 8;
+            constexpr auto kWeightCacheHint = static_cast<uint64_t>(kUseWeightEvictFirst ?
+                cute::TMA::CacheHintSm90::EVICT_FIRST : cute::TMA::CacheHintSm90::EVICT_NORMAL);
+            tma::copy_nd<BLOCK_K, BLOCK_N, kSwizzleSharedBMode, shared_b_dtype_t, 4, kWeightCacheHint>(
                 tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<shared_b_dtype_t*>(shared_storage.smem_b[stage_idx]), 1,
                 k_block_idx * BLOCK_K, half_n_idx, half_idx, expert_idx);
         } else {
