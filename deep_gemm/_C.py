@@ -518,6 +518,13 @@ def fp8_fp4_mega_moe_inference(
     activation_alpha=1.0,
     activation_beta=0.0,
     num_tokens_for_block_m=None,
+    sm90_register_weights=False,
+    sm90_bulk_weights=None,
+    sm90_bulk_directory=None,
+    sm90_bulk_sw128=False,
+    sm90_bulk_sw128_rs=False,
+    replica_catalog=None,
+    sm90_bulk_carry_packet=False,
 ):
     return _torch_ops.fp8_fp4_mega_moe(
         y,
@@ -545,6 +552,13 @@ def fp8_fp4_mega_moe_inference(
         num_tokens_for_block_m,
         rms_weights,
         rms_eps,
+        sm90_register_weights,
+        sm90_bulk_weights,
+        sm90_bulk_directory,
+        sm90_bulk_sw128,
+        sm90_bulk_sw128_rs,
+        replica_catalog,
+        sm90_bulk_carry_packet,
     )
 
 
@@ -568,6 +582,13 @@ def fp8_fp4_mega_moe(
     activation_alpha=1.0,
     activation_beta=0.0,
     num_tokens_for_block_m=None,
+    sm90_register_weights=False,
+    sm90_bulk_weights=None,
+    sm90_bulk_directory=None,
+    sm90_bulk_sw128=False,
+    sm90_bulk_sw128_rs=False,
+    replica_catalog=None,
+    sm90_bulk_carry_packet=False,
 ):
     """The pre-``_inference`` argument order: SwiGLU alpha/beta follow ``fast_math``."""
     return fp8_fp4_mega_moe_inference(
@@ -577,6 +598,10 @@ def fp8_fp4_mega_moe(
         num_max_tokens_per_rank, num_experts, num_topk, recipe, activation, activation_clamp_opt, fast_math,
         activation_alpha=activation_alpha, activation_beta=activation_beta,
         num_tokens_for_block_m=num_tokens_for_block_m,
+        sm90_register_weights=sm90_register_weights, sm90_bulk_weights=sm90_bulk_weights,
+        sm90_bulk_directory=sm90_bulk_directory, sm90_bulk_sw128=sm90_bulk_sw128,
+        sm90_bulk_sw128_rs=sm90_bulk_sw128_rs, replica_catalog=replica_catalog,
+        sm90_bulk_carry_packet=sm90_bulk_carry_packet,
     )
 
 

@@ -280,7 +280,15 @@ def fp8_fp4_mega_moe_inference(
     rms_eps: Optional[float] = None,
     activation_alpha: float = 1.0,
     activation_beta: float = 0.0,
-    num_tokens_for_block_m: Optional[int] = None
+    num_tokens_for_block_m: Optional[int] = None,
+    *,
+    sm90_register_weights: bool = False,
+    sm90_bulk_weights: Optional[torch.Tensor] = None,
+    sm90_bulk_directory: Optional[torch.Tensor] = None,
+    sm90_bulk_sw128: bool = False,
+    sm90_bulk_sw128_rs: bool = False,
+    replica_catalog: Optional[torch.Tensor] = None,
+    sm90_bulk_carry_packet: bool = False,
 ) -> None:
     """Run fused Mega MoE inference with optional RMSNorm.
 
@@ -295,6 +303,9 @@ def fp8_fp4_mega_moe_inference(
     (SwiGLU with the clamp applied after SiLU, no shared experts) or ``situ``.
     The recipe defaults to ``(1, 1, 128)`` on SM90 and ``(1, 1, 32)`` elsewhere.
     SM90: ``num_tokens_for_block_m`` (default: this rank's tokens) picks BLOCK_M; pass one value on all ranks.
+    The SM90 FP8 packed-weight options accept explicitly prepared weights and the original FP32
+    block scales. SW128 mode uses a contiguous pre-swizzled payload. The optional register
+    gather is for two-resident M16. The carry flag describes the payload supplied for this call.
     """
     _validate_activation(activation)
     recipe = recipe or ((1, 1, 128) if torch.cuda.get_device_capability(y.device)[0] == 9 else (1, 1, 32))
@@ -311,7 +322,14 @@ def fp8_fp4_mega_moe_inference(
         activation, activation_clamp,
         fast_math, rms_weights, rms_eps,
         activation_alpha, activation_beta,
-        num_tokens_for_block_m
+        num_tokens_for_block_m,
+        sm90_register_weights=sm90_register_weights,
+        sm90_bulk_weights=sm90_bulk_weights,
+        sm90_bulk_directory=sm90_bulk_directory,
+        sm90_bulk_sw128=sm90_bulk_sw128,
+        sm90_bulk_sw128_rs=sm90_bulk_sw128_rs,
+        replica_catalog=replica_catalog,
+        sm90_bulk_carry_packet=sm90_bulk_carry_packet,
     )
 
 

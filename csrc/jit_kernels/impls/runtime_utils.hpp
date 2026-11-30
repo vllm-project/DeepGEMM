@@ -211,7 +211,8 @@ static CUtensorMap make_tma_4d_desc(const torch::stable::Tensor& t,
                                     const int64_t& gmem_stride_0, const int64_t& gmem_stride_1, const int64_t& gmem_stride_2,
                                     const int& swizzle_mode, const int& swizzle_base = 0,
                                     const bool& allow_tf32 = false,
-                                    const bool& fp4_unpacked_smem = true) {
+                                    const bool& fp4_unpacked_smem = true,
+                                    const CUtensorMapL2promotion& l2_promotion = CU_TENSOR_MAP_L2_PROMOTION_L2_256B) {
     const auto elem_size = static_cast<int>(t.element_size());
     const auto num_gmem_stride_0_bytes = static_cast<cuuint64_t>(gmem_stride_0) * elem_size;
     const auto num_gmem_stride_1_bytes = static_cast<cuuint64_t>(gmem_stride_1) * elem_size;
@@ -246,7 +247,7 @@ static CUtensorMap make_tma_4d_desc(const torch::stable::Tensor& t,
         &tensor_map, aten_dtype_to_tensor_map_dtype(t.scalar_type(), allow_tf32, fp4_unpacked_smem),
         4, t.mutable_data_ptr(), gmem_dims, gmem_strides, smem_dims, elem_strides,
         CU_TENSOR_MAP_INTERLEAVE_NONE, mode_into_tensor_map_swizzle(swizzle_mode, swizzle_base),
-        CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+        l2_promotion, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
     return tensor_map;
 }
 
@@ -298,7 +299,8 @@ static CUtensorMap make_tma_5d_desc(const torch::stable::Tensor& t,
 }
 
 // Accepts `(N, K)` or localized `(2, N / 2, K)`, and returns 4D TMA descriptor `(1, 2, N / 2, K)`
-static CUtensorMap make_tma_weights_2d_desc(const torch::stable::Tensor& t, const int& block_k, const int& load_block_n, const int& swizzle_mode) {
+static CUtensorMap make_tma_weights_2d_desc(const torch::stable::Tensor& t, const int& block_k, const int& load_block_n, const int& swizzle_mode,
+                                         const CUtensorMapL2promotion& l2_promotion = CU_TENSOR_MAP_L2_PROMOTION_L2_256B) {
     const auto num_domains = LocalityDomainAllocator::get_num_locality_domains();
     const bool localized = t.dim() == 3;
     const auto n_per_domain = static_cast<int>(localized ? t.size(1) : t.size(0) / num_domains);
@@ -308,11 +310,12 @@ static CUtensorMap make_tma_weights_2d_desc(const torch::stable::Tensor& t, cons
                             k, n_per_domain, num_domains, 1,
                             block_k, load_block_n, 1, 1,
                             t.stride(-2), slice_stride, slice_stride * num_domains,
-                            swizzle_mode);
+                            swizzle_mode, 0, false, true, l2_promotion);
 }
 
 // Accepts `(B, N, K)` or localized `(2, B, N / 2, K)`, and returns 4D TMA descriptor `(B, 2, N / 2, K)`
-static CUtensorMap make_tma_weights_3d_desc(const torch::stable::Tensor& t, const int& block_k, const int& load_block_n, const int& swizzle_mode) {
+static CUtensorMap make_tma_weights_3d_desc(const torch::stable::Tensor& t, const int& block_k, const int& load_block_n, const int& swizzle_mode,
+                                         const CUtensorMapL2promotion& l2_promotion = CU_TENSOR_MAP_L2_PROMOTION_L2_256B) {
     const auto num_domains = LocalityDomainAllocator::get_num_locality_domains();
     const bool localized = t.dim() == 4;
     const auto num_batches = static_cast<int>(t.size(localized ? 1 : 0));
@@ -323,7 +326,7 @@ static CUtensorMap make_tma_weights_3d_desc(const torch::stable::Tensor& t, cons
                             k, n_per_domain, num_domains, num_batches,
                             block_k, load_block_n, 1, 1,
                             t.stride(-2), slice_stride, t.stride(localized ? 1 : 0),
-                            swizzle_mode);
+                            swizzle_mode, 0, false, true, l2_promotion);
 }
 
 static CUtensorMap make_tma_a_desc(const cute::UMMA::Major& major,

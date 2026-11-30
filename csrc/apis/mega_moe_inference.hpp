@@ -375,7 +375,14 @@ static void fp8_fp4_mega_moe(
     const float& activation_beta,
     const std::optional<int64_t>& num_tokens_for_block_m,
     const std::optional<torch::stable::Tensor>& rms_weights,
-    const std::optional<float>& rms_eps
+    const std::optional<float>& rms_eps,
+    const bool& sm90_register_weights,
+    const std::optional<torch::stable::Tensor>& sm90_bulk_weights,
+    const std::optional<torch::stable::Tensor>& sm90_bulk_directory,
+    const bool& sm90_bulk_sw128,
+    const bool& sm90_bulk_sw128_rs,
+    const std::optional<torch::stable::Tensor>& replica_catalog,
+    const bool& sm90_bulk_carry_packet
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
@@ -383,6 +390,13 @@ static void fp8_fp4_mega_moe(
     // Config checks
     // On SM90, the recipe sets the activation SF granularity only, weight SF words are checked below
     const auto arch_major = jit->device.get_arch_major();
+    DG_HOST_ASSERT((not sm90_register_weights and not sm90_bulk_weights.has_value()) or
+                   (arch_major == 9 and num_tokens_for_block_m.has_value()));
+    DG_HOST_ASSERT(not sm90_bulk_directory.has_value() or sm90_bulk_weights.has_value());
+    DG_HOST_ASSERT(not sm90_bulk_sw128 or (sm90_bulk_weights.has_value() and not sm90_bulk_directory.has_value()));
+    DG_HOST_ASSERT(not sm90_bulk_sw128_rs or sm90_bulk_sw128);
+    DG_HOST_ASSERT(not sm90_bulk_carry_packet or (arch_major == 9 and sm90_bulk_sw128));
+    DG_HOST_ASSERT(not sm90_register_weights or not sm90_bulk_weights.has_value());
     const auto num_tokens = static_cast<int>(y.size(0));
     const auto [rm, rn, rk] = recipe;
     DG_HOST_ASSERT(rm == 1 and rn == 1 and rk == (arch_major == 9 ? 128 : 32));
@@ -472,6 +486,16 @@ static void fp8_fp4_mega_moe(
         DG_HOST_ASSERT(cumulative_local_expert_recv_stats->is_contiguous());
     }
 
+    // Keep the catalog in a separate read-only device tensor. Callers retain it
+    // until all graph replays using its address have finished.
+    if (replica_catalog.has_value()) {
+        DG_HOST_ASSERT(arch_major == 9 and routed_fp8 and (num_experts == 352 or num_experts == 416));
+        DG_HOST_ASSERT(replica_catalog->scalar_type() == torch::headeronly::ScalarType::Int);
+        DG_HOST_ASSERT(replica_catalog->dim() == 2 and replica_catalog->size(0) == 128 and replica_catalog->size(1) == 2);
+        DG_HOST_ASSERT(replica_catalog->is_contiguous() and replica_catalog->is_cuda());
+        DG_HOST_ASSERT(replica_catalog->device() == y.device());
+    }
+
     // Check buffer bytes
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts_ = num_experts_per_rank * num_ranks;
@@ -528,6 +552,7 @@ static void fp8_fp4_mega_moe(
                               shared_l1_weights, shared_l2_weights,
                               shared_l1_weights_sf, shared_l2_weights_sf,
                               cumulative_local_expert_recv_stats,
+                              replica_catalog,
                               sym_buffer_ptrs,
                               rank_idx, num_max_tokens_per_rank,
                               num_experts_per_rank,
@@ -535,7 +560,8 @@ static void fp8_fp4_mega_moe(
                               num_tokens, checked_int(num_tokens_for_block_m.value_or(num_tokens)), num_topk,
                               hidden, intermediate_hidden,
                               activation_clamp, activation == "swiglustep", activation_alpha, activation_beta, fast_math,
-                              routed_fp8);
+                              routed_fp8, sm90_register_weights, sm90_bulk_weights, sm90_bulk_directory,
+                              sm90_bulk_sw128, sm90_bulk_sw128_rs, sm90_bulk_carry_packet);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -954,7 +980,14 @@ static void fp8_fp4_mega_moe(
     const double& activation_beta,
     const std::optional<int64_t>& num_tokens_for_block_m,
     const std::optional<torch::stable::Tensor>& rms_weights,
-    const std::optional<double>& rms_eps) {
+    const std::optional<double>& rms_eps,
+    const bool& sm90_register_weights,
+    const std::optional<torch::stable::Tensor>& sm90_bulk_weights,
+    const std::optional<torch::stable::Tensor>& sm90_bulk_directory,
+    const bool& sm90_bulk_sw128,
+    const bool& sm90_bulk_sw128_rs,
+    const std::optional<torch::stable::Tensor>& replica_catalog,
+    const bool& sm90_bulk_carry_packet) {
     mega_moe::inference::fp8_fp4_mega_moe(
         y, {l1_weights_tuple, l1_weights_tuple_sf}, {l2_weights_tuple, l2_weights_tuple_sf},
         make_optional_tensor_pair(shared_l1_weights_tuple_opt, shared_l1_weights_tuple_opt_sf),
@@ -964,7 +997,9 @@ static void fp8_fp4_mega_moe(
         mega_moe::inference::checked_int(num_experts), mega_moe::inference::checked_int(num_topk), checked_recipe(recipe),
         activation, activation_clamp_opt, fast_math,
         static_cast<float>(activation_alpha), static_cast<float>(activation_beta), num_tokens_for_block_m,
-        rms_weights, rms_eps.has_value() ? std::optional<float>(static_cast<float>(rms_eps.value())) : std::nullopt);
+        rms_weights, rms_eps.has_value() ? std::optional<float>(static_cast<float>(rms_eps.value())) : std::nullopt,
+        sm90_register_weights, sm90_bulk_weights, sm90_bulk_directory, sm90_bulk_sw128, sm90_bulk_sw128_rs,
+        replica_catalog, sm90_bulk_carry_packet);
 }
 
 template <bool use_trtllm_weights>
@@ -1060,7 +1095,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(deep_gemm, m) {
     m.def("get_symm_buffer_size_for_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, str mma_type, str activation, int num_shared_experts) -> (int, int[])");
     m.def("_slice_symm_buffer_for_mega_moe(Tensor(a) buffer, int[] layout_info) -> (Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a))");
 
-    m.def("fp8_fp4_mega_moe(Tensor(a!) y, Tensor l1_weights_tuple, Tensor l1_weights_tuple_sf, Tensor l2_weights_tuple, Tensor l2_weights_tuple_sf, Tensor? shared_l1_weights_tuple_opt, Tensor? shared_l1_weights_tuple_opt_sf, Tensor? shared_l2_weights_tuple_opt, Tensor? shared_l2_weights_tuple_opt_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, int? num_tokens_for_block_m, Tensor? rms_weights, float? rms_eps) -> ()");
+    m.def("fp8_fp4_mega_moe(Tensor(a!) y, Tensor l1_weights_tuple, Tensor l1_weights_tuple_sf, Tensor l2_weights_tuple, Tensor l2_weights_tuple_sf, Tensor? shared_l1_weights_tuple_opt, Tensor? shared_l1_weights_tuple_opt_sf, Tensor? shared_l2_weights_tuple_opt, Tensor? shared_l2_weights_tuple_opt_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, int? num_tokens_for_block_m, Tensor? rms_weights, float? rms_eps, bool sm90_register_weights=False, Tensor? sm90_bulk_weights=None, Tensor? sm90_bulk_directory=None, bool sm90_bulk_sw128=False, bool sm90_bulk_sw128_rs=False, Tensor? replica_catalog=None, bool sm90_bulk_carry_packet=False) -> ()");
     m.def("bf16_mega_moe(Tensor(a!) y, Tensor l1_weights, Tensor l2_weights, Tensor? shared_l1_weights_opt, Tensor? shared_l2_weights_opt, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, Tensor? post_expert_norm_gamma_opt, float post_expert_norm_eps) -> ()");
     m.def("bf16_mega_moe_trtllm(Tensor(a!) y, Tensor l1_weights, Tensor l2_weights, Tensor? shared_l1_weights_opt, Tensor? shared_l2_weights_opt, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, Tensor? post_expert_norm_gamma_opt, float post_expert_norm_eps) -> ()");
     m.def("fp4_fp4_mega_moe(Tensor(a!) y, Tensor l1_weights_tuple, Tensor l1_weights_tuple_sf, Tensor l2_weights_tuple, Tensor l2_weights_tuple_sf, Tensor? shared_l1_weights_opt, Tensor? shared_l2_weights_opt, Tensor? x_bf16_opt, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, Tensor? l1_alphas_opt, Tensor? l2_alphas_opt, Tensor? a2_scales_opt, Tensor? post_expert_norm_gamma_opt, float post_expert_norm_eps) -> ()");
