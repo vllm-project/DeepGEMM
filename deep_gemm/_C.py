@@ -601,7 +601,59 @@ def bf16_mega_moe(
     post_expert_norm_gamma_opt=None,
     post_expert_norm_eps=0.0,
 ):
+    # Fork: the post-expert norm runs on the fork BF16 kernel
+    if post_expert_norm_gamma_opt is not None:
+        return bf16_mega_moe_ext(
+            y, l1_weights, l2_weights, shared_l1_weights_opt, shared_l2_weights_opt,
+            cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
+            num_max_tokens_per_rank, num_experts, num_topk, activation, activation_clamp_opt, fast_math,
+            activation_alpha, activation_beta, post_expert_norm_gamma_opt, post_expert_norm_eps, 'native',
+        )
     return _torch_ops.bf16_mega_moe(
+        y,
+        l1_weights,
+        l2_weights,
+        shared_l1_weights_opt,
+        shared_l2_weights_opt,
+        cumulative_local_expert_recv_stats,
+        sym_buffer,
+        sym_buffer_ptrs,
+        rank_idx,
+        num_max_tokens_per_rank,
+        num_experts,
+        num_topk,
+        activation,
+        activation_clamp_opt,
+        fast_math,
+        activation_alpha,
+        activation_beta,
+    )
+
+
+def bf16_mega_moe_ext(
+    y,
+    l1_weights,
+    l2_weights,
+    shared_l1_weights_opt,
+    shared_l2_weights_opt,
+    cumulative_local_expert_recv_stats,
+    sym_buffer,
+    sym_buffer_ptrs,
+    rank_idx,
+    num_max_tokens_per_rank,
+    num_experts,
+    num_topk,
+    activation,
+    activation_clamp_opt,
+    fast_math,
+    activation_alpha=1.0,
+    activation_beta=0.0,
+    post_expert_norm_gamma_opt=None,
+    post_expert_norm_eps=0.0,
+    weight_layout='native',
+):
+    """Fork BF16 kernel (``sm100_bf16_mega_moe_ext``): the post-expert norm and TRT-LLM weights."""
+    return _torch_ops.bf16_mega_moe_ext(
         y,
         l1_weights,
         l2_weights,
@@ -621,6 +673,7 @@ def bf16_mega_moe(
         activation_beta,
         post_expert_norm_gamma_opt,
         post_expert_norm_eps,
+        weight_layout,
     )
 
 
@@ -645,26 +698,11 @@ def bf16_mega_moe_trtllm(
     post_expert_norm_gamma_opt=None,
     post_expert_norm_eps=0.0,
 ):
-    return _torch_ops.bf16_mega_moe_trtllm(
-        y,
-        l1_weights,
-        l2_weights,
-        shared_l1_weights_opt,
-        shared_l2_weights_opt,
-        cumulative_local_expert_recv_stats,
-        sym_buffer,
-        sym_buffer_ptrs,
-        rank_idx,
-        num_max_tokens_per_rank,
-        num_experts,
-        num_topk,
-        activation,
-        activation_clamp_opt,
-        fast_math,
-        activation_alpha,
-        activation_beta,
-        post_expert_norm_gamma_opt,
-        post_expert_norm_eps,
+    return bf16_mega_moe_ext(
+        y, l1_weights, l2_weights, shared_l1_weights_opt, shared_l2_weights_opt,
+        cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
+        num_max_tokens_per_rank, num_experts, num_topk, activation, activation_clamp_opt, fast_math,
+        activation_alpha, activation_beta, post_expert_norm_gamma_opt, post_expert_norm_eps, 'trtllm',
     )
 
 
@@ -860,6 +898,7 @@ def get_symm_buffer_size_for_mega_moe(
 get_token_alignment_for_mega_moe_inference = get_token_alignment_for_mega_moe
 get_block_m_for_mega_moe_inference = get_block_m_for_mega_moe
 get_symm_buffer_size_for_mega_moe_inference = get_symm_buffer_size_for_mega_moe
+get_symm_buffer_ext_bytes_for_bf16_mega_moe = _torch_ops.get_symm_buffer_ext_bytes_for_bf16_mega_moe
 bf16_mega_moe_inference = bf16_mega_moe
 
 
@@ -1028,6 +1067,7 @@ _PUBLIC_API = [
     'get_symm_buffer_size_for_mega_moe', 'get_symm_buffer_size_for_mega_moe_inference',
     'fp8_fp4_mega_moe', 'fp8_fp4_mega_moe_inference',
     'bf16_mega_moe', 'bf16_mega_moe_inference', 'bf16_mega_moe_trtllm',
+    'bf16_mega_moe_ext', 'get_symm_buffer_ext_bytes_for_bf16_mega_moe',
     'fp4_fp4_mega_moe', 'fp4_fp4_mega_moe_trtllm',
     'get_token_alignment_for_nvfp4_mega_moe',
     'get_block_m_for_nvfp4_mega_moe',
