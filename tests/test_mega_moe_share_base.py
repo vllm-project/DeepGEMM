@@ -111,7 +111,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         expected[name] = run(buf)
         buf.destroy()
 
-    # The legacy BF16 name without fork features is upstream's kernel
+    # The legacy BF16 name (the fork BF16 kernel) without fork features matches upstream's kernel bitwise
     buf = make['bf16']()
     assert torch.equal(run_bf16(buf, False, use_inference_name=True), expected['bf16']), \
         '`bf16_mega_moe` without fork features differs from `bf16_mega_moe_inference`'

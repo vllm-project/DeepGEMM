@@ -1,7 +1,7 @@
 # Mega MoE: upstream files and fork files
 
 The fork (vllm-project/DeepGEMM) keeps every Mega MoE file that upstream (deepseek-ai/DeepGEMM) has equal to
-upstream, except for three kinds of hunks, and puts everything else in separate files. An upstream sync can then
+upstream, except for four kinds of hunks, and puts everything else in separate files. An upstream sync can then
 copy upstream's files and re-apply the allowed hunks.
 
 ## The exactness rule
@@ -28,6 +28,9 @@ Allowed hunks:
 3. One bug fix in the BF16 kernel: `kNumReusableSmemBytes = offsetof(SharedStorage, task_infos)`. Upstream's
    `dispatch_barriers` offset lets the final combine overwrite the task infos, which the non-epilogue warps may
    still read.
+4. One dispatch rule in `heuristics/mega_moe_inference.hpp`: an FP8 token of at most 8 KiB is pulled in one chunk, as
+   before upstream's inference rework. Upstream's two chunks for 6-8 KiB tokens slow top-8 FP8 dispatch as ranks
+   grow (hidden 7168, intermediate 2048: 1.16x at 16 ranks, 1.2x at 32).
 
 Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 
@@ -35,7 +38,7 @@ Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 
 | File | What it adds |
 | --- | --- |
-| `impls/sm100_bf16_mega_moe_ext.cuh`, `csrc/jit_kernels/impls/sm100_bf16_mega_moe_ext.hpp`, `csrc/apis/bf16_mega_moe_ext.hpp` | `sm100_bf16_mega_moe_ext`: upstream's BF16 kernel plus barrier-free dispatch (the last SM to count an expert publishes its count), direct coalesced combine stores, the post-expert norm and TRT-LLM weights. Op `bf16_mega_moe_ext(..., weight_layout)` |
+| `impls/sm100_bf16_mega_moe_ext.cuh`, `csrc/jit_kernels/impls/sm100_bf16_mega_moe_ext.hpp`, `csrc/apis/bf16_mega_moe_ext.hpp` | `sm100_bf16_mega_moe_ext`: upstream's BF16 kernel plus barrier-free dispatch (the last SM to count an expert publishes its count), direct coalesced combine stores, the post-expert norm and TRT-LLM weights. Op `bf16_mega_moe_ext(..., weight_layout)`, behind every legacy `bf16_mega_moe` call |
 | `layout/mega_moe_ext.cuh` | `layout::inference::ext::MegaMoEExtBuffer`: upstream's `MegaMoEBuffer` plus the post-expert norm partials; `get_symm_buffer_ext_bytes_for_bf16_mega_moe` is its extra size |
 | `impls/sm100_nvfp4_mega_moe.cuh`, `layout/nvfp4_mega_moe.cuh`, `csrc/jit_kernels/{impls,heuristics}/*nvfp4_mega_moe.hpp`, `csrc/apis/nvfp4_mega_moe.hpp`, `deep_gemm/mega_moe/nvfp4.py` | The NVFP4 kernel behind both `nvfp4_mega_moe` (`NVFP4SymmBuffer`) and `fp4_fp4_mega_moe` (`FP4SymmBuffer`): packed E2M1 with per-16 E4M3 scales, MXFP8 or BF16 shared experts (from the buffer, or from the caller's `x_bf16`), per-expert gate/up L1 alphas, per-expert L2 input scales folded in by the kernel, per-token input scales, the post-expert norm, TRT-LLM weights; for the FP4 x FP4 API only, dev's B300 EP4 decode tile (`get_block_m_for_fp4_fp4_mega_moe`). See [NVFP4 MegaMoE](nvfp4-mega-moe.md) |
 | `deep_gemm/include/deep_gemm/ptx/nvfp4.cuh`, `deep_gemm/utils/nvfp4.py` | NVFP4 PTX helpers of the NVFP4 kernel, and NVFP4 quantization utilities for callers and tests |
@@ -61,9 +64,10 @@ Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
   `get_symm_buffer_size_for_mega_moe` / `get_token_alignment_for_mega_moe`) keep the signatures vLLM calls, and pick:
   - SM90: the SM90 kernel and its layout;
   - `mma_type='fp4xfp4'`: the NVFP4 kernel (`SymmBuffer` returns an `FP4SymmBuffer`);
-  - `bf16_mega_moe` with `post_expert_norm_gamma` or `weight_layout='trtllm'`: the fork BF16 kernel. The BF16
-    buffer of the legacy names has room for its norm partials;
-  - otherwise upstream's kernels.
+  - `bf16_mega_moe`: the fork BF16 kernel, with or without its features. Without the barrier-free dispatch, upstream's
+    BF16 kernel is up to 1.1x slower at small batches on 32 ranks. The BF16 buffer of the legacy names has room for the
+    norm partials;
+  - otherwise (FP8 on SM100) upstream's kernels.
 - `nvfp4_mega_moe` / `NVFP4SymmBuffer` / `get_block_m_for_nvfp4_mega_moe` are fork-only names.
 
 Every SM100 buffer starts with `layout::inference::Workspace`, whose signals are zero again when a kernel exits, so
@@ -71,7 +75,7 @@ buffers of different kernels can alias one allocation (`base=`) when they run on
 
 ## Resyncing with upstream
 
-1. Copy upstream's versions of the files under "The exactness rule" and re-apply the three kinds of hunks.
+1. Copy upstream's versions of the files under "The exactness rule" and re-apply the four kinds of hunks.
 2. Port upstream's kernel changes to the fork kernels where they apply: `sm100_bf16_mega_moe_ext` follows upstream's
    BF16 kernel, `sm100_nvfp4_mega_moe` its FP8 kernel's protocol, and `DecodeShapedMegaMoEScheduler`
    re-implements upstream's `get_next_task()` and `mainloop()`.

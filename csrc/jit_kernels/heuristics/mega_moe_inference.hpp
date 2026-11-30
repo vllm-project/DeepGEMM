@@ -221,8 +221,12 @@ static MegaMoEInferenceConfig get_mega_moe_inference_config(
     const int num_non_epilogue_threads = 128;
 
     // Dispatch config
-    const auto [num_bytes_per_pull, num_pull_tokens] = mega_moe::get_pull_config(
+    auto [num_bytes_per_pull, num_pull_tokens] = mega_moe::get_pull_config(
         hidden * get_num_mma_elem_bytes(mma_kind));
+    // Fork: as before the inference rework, pull an FP8 token of at most 8 KiB in one chunk. Upstream's two chunks
+    // for 6-8 KiB tokens slow top-8 dispatch as ranks grow (hidden 7168, intermediate 2048: 1.16x at 16 ranks, 1.2x at 32)
+    if (mma_kind == MmaKind::MXFP8FP4 and num_pull_tokens == 1 and hidden <= 8192)
+        num_bytes_per_pull = hidden;
 
     // Pipeline
     const auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe_inference(

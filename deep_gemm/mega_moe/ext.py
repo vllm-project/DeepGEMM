@@ -5,7 +5,7 @@ fp8_fp4_mega_moe, bf16_mega_moe, fp4_fp4_mega_moe}`` keep the signatures vLLM us
 
 - SM90: the SM90 kernel (``sm90_fp8_fp4_mega_moe``) on its frozen layout
 - ``mma_type='fp4xfp4'``: the NVFP4 kernel (``mega_moe.nvfp4``)
-- BF16 with the post-expert norm or ``weight_layout='trtllm'``: the fork BF16 kernel (``sm100_bf16_mega_moe_ext``)
+- BF16: the fork BF16 kernel (``sm100_bf16_mega_moe_ext``), whose barrier-free dispatch upstream's lacks
 - otherwise: upstream's kernels, through the ``*_inference`` names
 
 Upstream's ``mega_moe.compat`` maps these names onto the ``*_inference`` names; the package exports these instead.
@@ -22,7 +22,6 @@ from .inference import (
     MegaMoEInferenceSymmetricBuffer,
     _interleave_weights,
     _validate_activation,
-    bf16_mega_moe_inference,
     fp8_fp4_mega_moe_inference,
     transform_weights_for_mega_moe_inference,
 )
@@ -241,7 +240,7 @@ def bf16_mega_moe(
     post_expert_norm_eps: float = 0.0,
     weight_layout: str = "native"
 ) -> None:
-    """``bf16_mega_moe_inference``, or the fork BF16 kernel for the post-expert norm or TRT-LLM weights.
+    """The fork BF16 kernel: upstream's BF16 kernel with barrier-free dispatch, the post-expert norm and TRT-LLM weights.
 
     ``weight_layout="trtllm"`` takes TRT-LLM's BF16 MoE weights as is (no shared experts, see ``mega_moe.trtllm``).
     ``post_expert_norm_gamma`` (FP32, ``hidden``) RMS-normalizes every routed expert's output before the top-k
@@ -251,11 +250,6 @@ def bf16_mega_moe(
     assert activation in ('swiglu', 'swiglustep'), \
         f'BF16 Mega MoE supports `swiglu` or `swiglustep`, got `{activation}`'
     validate_weight_layout(weight_layout)
-    if post_expert_norm_gamma is None and weight_layout == 'native':
-        return bf16_mega_moe_inference(
-            y, l1_weights, l2_weights, sym_buffer,
-            shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats,
-            activation, activation_clamp, fast_math, activation_alpha, activation_beta)
     _C.bf16_mega_moe_ext(
         y,
         l1_weights,

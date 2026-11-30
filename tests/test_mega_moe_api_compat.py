@@ -79,14 +79,13 @@ def test_dispatch():
     gamma = torch.empty(128)
     with mock.patch.object(deep_gemm._C, 'bf16_mega_moe_inference') as upstream, \
          mock.patch.object(deep_gemm._C, 'bf16_mega_moe_ext') as fork:
+        # Every legacy BF16 call runs the fork BF16 kernel (dev's barrier-free dispatch), with or without its features
         deep_gemm.bf16_mega_moe(y, w, w, buf)
-        upstream.assert_called_once()
-        fork.assert_not_called()
         deep_gemm.bf16_mega_moe(y, w, w, buf, post_expert_norm_gamma=gamma, post_expert_norm_eps=1e-6)
         deep_gemm.bf16_mega_moe(y, w, w, buf, weight_layout='trtllm')
-        assert [c.args[-1] for c in fork.call_args_list] == ['native', 'trtllm']
-        assert fork.call_args_list[0].args[-3] is gamma
-        assert upstream.call_count == 1
+        assert [c.args[-1] for c in fork.call_args_list] == ['native', 'native', 'trtllm']
+        assert [c.args[-3] is gamma for c in fork.call_args_list] == [False, True, False]
+        upstream.assert_not_called()
     with mock.patch.object(deep_gemm._C, 'fp8_fp4_mega_moe_inference') as upstream, \
          mock.patch.object(deep_gemm._C, 'sm90_fp8_fp4_mega_moe') as sm90, \
          mock.patch.object(ext, '_is_sm90', return_value=False):
