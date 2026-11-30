@@ -97,10 +97,18 @@ def test_dispatch():
     with mock.patch.object(deep_gemm._C, 'fp8_fp4_mega_moe_inference') as upstream, \
          mock.patch.object(deep_gemm._C, 'sm90_fp8_fp4_mega_moe') as sm90, \
          mock.patch.object(ext, '_is_sm90', return_value=True):
-        deep_gemm.fp8_fp4_mega_moe(y, (w, w), (w, w), buf, num_tokens_for_block_m=64)
+        deep_gemm.fp8_fp4_mega_moe(y, (w, w), (w, w), make_buffer(is_sm90_layout=True), num_tokens_for_block_m=64)
         sm90.assert_called_once()
         assert tuple(sm90.call_args.args[12]) == (1, 1, 128) and sm90.call_args.args[-1] == 64
         upstream.assert_not_called()
+        # A buffer with the SM100 layout (e.g. from `get_symm_buffer_for_mega_moe_inference`) must not reach the SM90 kernel
+        try:
+            deep_gemm.fp8_fp4_mega_moe(y, (w, w), (w, w), buf)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError('The SM90 kernel accepted a buffer without the SM90 layout')
+        sm90.assert_called_once()
     for name in ('bf16_mega_moe', 'fp4_fp4_mega_moe'):
         try:
             getattr(deep_gemm, name)(y, w, w, buf, weight_layout='other')

@@ -39,6 +39,12 @@ CASES = {
     'fp4_masked_norm': ('fp4xfp4', 6144, 2048, 64, 8, 0, dict(norm=True, masked=0.3)),
     'fp4_bf16_shared': ('fp4xfp4', 6144, 3072, 32, 4, 1, dict()),
     'fp4_trtllm_norm': ('fp4xfp4', 6144, 2048, 64, 8, 0, dict(random_alphas=True, a2=True, norm=True, trtllm=True)),
+    # Rank 1 has no tokens, and/or every token picks the first experts of rank 0
+    'nv_empty_hot': ('nvfp4', 4096, 1536, 32, 8, 0, dict(empty_rank=1, hot=True, random_alphas=True)),
+    'fp4_norm_empty': ('fp4xfp4', 6144, 2048, 64, 8, 0, dict(random_alphas=True, a2=True, norm=True, empty_rank=1)),
+    'fp4_norm_hot_masked': ('fp4xfp4', 6144, 2048, 64, 8, 0, dict(norm=True, hot=True, masked=0.3)),
+    'fp4_trtllm_empty_hot': ('fp4xfp4', 6144, 2048, 64, 8, 0,
+                             dict(random_alphas=True, a2=True, norm=True, trtllm=True, empty_rank=1, hot=True)),
 }
 
 
@@ -88,6 +94,8 @@ def replay_and_check_signals(name, num_tokens, buf, run, y, expected, rank, num_
         dist.barrier()
         signals = buf.buffer[28:get_num_signal_bytes(buf, num_ranks)]
         num_dirty = signals.count_nonzero().item()
+        # The next replay's dispatch writes into the peers' workspaces at once, so every rank checks first
+        dist.barrier()
         if num_dirty:
             offsets = (signals != 0).nonzero().flatten() + 28
             print(f'DIRTY {name}/T{num_tokens} rank={rank} replay={i} n={num_dirty} '
@@ -100,11 +108,17 @@ def replay_and_check_signals(name, num_tokens, buf, run, y, expected, rank, num_
 def run_case(name, num_tokens, rank, num_ranks, group, num_graph_replays=0):
     api, hidden, intermediate, num_experts_per_rank, num_topk, num_shared, opts = CASES[name]
     num_experts = num_experts_per_rank * num_ranks
+    # Every rank sizes its buffer for the requested count; `empty_rank` has no tokens
+    num_max_tokens = num_tokens
+    if opts.get('empty_rank') == rank:
+        num_tokens = 0
     torch.manual_seed(1000 * rank + num_tokens)
     x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
     scores = torch.randn((num_tokens, num_experts), dtype=torch.float32, device='cuda').sigmoid()
     topk_weights, topk_idx = scores.topk(num_topk, -1)
     topk_weights = topk_weights / topk_weights.sum(-1, keepdim=True)
+    if opts.get('hot'):
+        topk_idx = torch.arange(num_topk, device='cuda').expand(num_tokens, num_topk).contiguous()
     if opts.get('masked', 0):
         topk_idx[torch.rand_like(topk_weights) < opts['masked']] = -1
         topk_weights.masked_fill_(topk_idx < 0, 0)
@@ -138,17 +152,18 @@ def run_case(name, num_tokens, rank, num_ranks, group, num_graph_replays=0):
     outputs = {}
     if api == 'nvfp4':
         shared_dtype = torch.bfloat16 if opts.get('shared_dtype') == 'bf16' else torch.float8_e4m3fn
-        buf = deep_gemm.NVFP4SymmBuffer(group, num_experts, max(num_tokens, 1), num_topk, hidden, intermediate,
+        buf = deep_gemm.NVFP4SymmBuffer(group, num_experts, max(num_max_tokens, 1), num_topk, hidden, intermediate,
                                         num_shared, shared_dtype=shared_dtype)
         if opts.get('x_scales'):
             x = (x.float() * torch.logspace(-3, 1, num_tokens, device='cuda')[:, None]).to(torch.bfloat16)
             x_scales = x.float().abs().amax(-1).clamp_min(1e-12) / 2688
             qx = quantize(x.float() / x_scales[:, None], 'nvfp4')
             buf.x_scales[:num_tokens].copy_(x_scales)
-        else:
+        elif num_tokens:
             qx = quantize(x, 'nvfp4')
-        buf.x[:num_tokens].copy_(qx[0])
-        buf.x_sf[:num_tokens].copy_(qx[1])
+        if num_tokens:
+            buf.x[:num_tokens].copy_(qx[0])
+            buf.x_sf[:num_tokens].copy_(qx[1])
         buf.topk_idx[:num_tokens].copy_(topk_idx)
         buf.topk_weights[:num_tokens].copy_(topk_weights)
         if num_shared:
@@ -175,15 +190,17 @@ def run_case(name, num_tokens, rank, num_ranks, group, num_graph_replays=0):
         if num_graph_replays:
             replay_and_check_signals(name, num_tokens, buf, run, y, outputs['y'], rank, num_ranks, num_graph_replays)
     else:
-        buf = deep_gemm.get_symm_buffer_for_mega_moe(group, num_experts, max(num_tokens, 1), num_topk, hidden, intermediate,
+        buf = deep_gemm.get_symm_buffer_for_mega_moe(group, num_experts, max(num_max_tokens, 1), num_topk, hidden, intermediate,
                                                      num_shared_experts=num_shared, mma_type='fp4xfp4')
-        qx, qx_sf = per_token_cast_to_nvfp4(x, gran_k=16, use_packed_e4m3=True)
+        if num_tokens:
+            qx, qx_sf = per_token_cast_to_nvfp4(x, gran_k=16, use_packed_e4m3=True)
         layouts = {'native': transformed}
         if opts.get('trtllm'):
             layouts['trtllm'] = to_trtllm_fp4_weights(w[0][0], w[0][1], w[1][0], w[1][1], hidden, intermediate)
         for layout, (l1, l2) in layouts.items():
-            buf.x[:num_tokens].copy_(qx.view(torch.uint8))
-            buf.x_sf[:num_tokens].copy_(qx_sf)
+            if num_tokens:
+                buf.x[:num_tokens].copy_(qx.view(torch.uint8))
+                buf.x_sf[:num_tokens].copy_(qx_sf)
             buf.topk_idx[:num_tokens].copy_(topk_idx)
             buf.topk_weights[:num_tokens].copy_(topk_weights)
             y = torch.empty_like(x)

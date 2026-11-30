@@ -90,6 +90,8 @@ class SymmBuffer(MegaMoEInferenceSymmetricBuffer):
         self.num_shared_experts = num_shared_experts
         self.mma_type = mma_type
         self.activation = activation
+        # The SM90 kernel reads the SM90 layout, which `MegaMoEInferenceSymmetricBuffer` does not have
+        self.is_sm90_layout = _is_sm90()
 
         # Allocate or reuse a symmetric buffer
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
@@ -203,6 +205,8 @@ def fp8_fp4_mega_moe(
             recipe or (1, 1, 32), activation, activation_clamp, fast_math, rms_weights, rms_eps,
             activation_alpha, activation_beta)
     assert rms_weights is None, 'RMSNorm is SM100-only'
+    assert getattr(sym_buffer, 'is_sm90_layout', False), \
+        'SM90 needs the buffer of `SymmBuffer` / `get_symm_buffer_for_mega_moe`, the `_inference` buffers have the SM100 layout'
     _C.sm90_fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,

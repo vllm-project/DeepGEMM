@@ -29,6 +29,9 @@ def _check_signals_clean(buffer, rank_idx: int):
     num_barrier_bytes = 28
     signals = buffer.buffer[num_barrier_bytes:_get_num_signal_bytes(buffer)]
     num_dirty = signals.count_nonzero().item()
+    # The next launch's dispatch writes into the peers' workspaces at once, so no rank may start it before every rank
+    # has checked its own
+    dist.barrier()
     assert num_dirty == 0, f'Rank {rank_idx}: {num_dirty} signal bytes are not cleaned after the launch'
 
 
