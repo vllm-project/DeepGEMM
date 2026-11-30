@@ -571,7 +571,7 @@ def get_block_m_for_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, nu
         return _torch_ops.get_block_m_for_sm90_mega_moe(
             num_ranks, num_experts, num_max_tokens_per_rank, num_tokens, num_topk, mma_type)
     if mma_type == 'fp4xfp4':
-        return _torch_ops.get_block_m_for_nvfp4_mega_moe(
+        return _torch_ops.get_block_m_for_fp4_fp4_mega_moe(
             num_ranks, num_experts, num_max_tokens_per_rank, num_tokens, num_topk)
     return _torch_ops.get_block_m_for_mega_moe_inference(
         num_ranks, num_experts, num_max_tokens_per_rank, num_tokens, num_topk, mma_type)
@@ -945,6 +945,7 @@ def get_symm_buffer_size_for_mega_moe(
 
 
 get_symm_buffer_ext_bytes_for_bf16_mega_moe = _torch_ops.get_symm_buffer_ext_bytes_for_bf16_mega_moe
+get_block_m_for_fp4_fp4_mega_moe = _torch_ops.get_block_m_for_fp4_fp4_mega_moe
 
 
 def get_symm_buffer_size_for_nvfp4_mega_moe(
@@ -1144,7 +1145,7 @@ _PUBLIC_API = [
     'get_token_alignment_for_nvfp4_mega_moe',
     'get_block_m_for_nvfp4_mega_moe',
     'get_symm_buffer_size_for_nvfp4_mega_moe',
-    'get_symm_buffer_size_for_fp4_fp4_mega_moe',
+    'get_symm_buffer_size_for_fp4_fp4_mega_moe', 'get_block_m_for_fp4_fp4_mega_moe',
     'nvfp4_mega_moe',
     'bf16_mega_gate',
     # FP8/FP4 GEMMs

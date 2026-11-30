@@ -48,7 +48,8 @@ static void sm100_nvfp4_mega_moe(
     const float* l2_alpha,
     const float& l2_activation_scale, const float* l2_activation_scales,
     const bool& use_x_scales,
-    const float* post_expert_norm_gamma, const float& post_expert_norm_eps
+    const float* post_expert_norm_gamma, const float& post_expert_norm_eps,
+    const bool& is_fp4_fp4_api
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -65,7 +66,7 @@ static void sm100_nvfp4_mega_moe(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
         num_ring_tokens, num_sf_ring_tokens,
-        shared_bf16 and shared_full_k);
+        shared_bf16 and shared_full_k, is_fp4_fp4_api);
     const int shared_block_k = config.block_k / (shared_bf16 and not shared_full_k ? 2 : 1);
     if constexpr (use_trtllm_weights) {
         // The shuffled TMA boxes and the L1 output packing use exactly 128 rows

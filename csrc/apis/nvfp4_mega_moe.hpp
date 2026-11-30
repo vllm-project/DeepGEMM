@@ -35,10 +35,12 @@ static int get_token_alignment_for_nvfp4_mega_moe() {
 
 static int get_block_m_for_nvfp4_mega_moe(
     const int& num_ranks, const int& num_experts,
-    const int& num_max_tokens_per_rank, const int& num_tokens, const int& num_topk) {
+    const int& num_max_tokens_per_rank, const int& num_tokens, const int& num_topk,
+    const bool& is_fp4_fp4_api = false) {
     DG_HOST_ASSERT(num_tokens >= 0);
     const auto [cluster_size, block_m, store_block_m, block_k, num_epilogue_threads] =
-        get_block_config_for_nvfp4_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens);
+        get_block_config_for_nvfp4_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens,
+                                            is_fp4_fp4_api);
     return block_m;
 }
 
@@ -220,6 +222,8 @@ static std::tuple<int64_t, std::vector<int64_t>> get_symm_buffer_size_for_fp4_fp
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const int& num_shared_experts = 0) {
+    // NVFP4 requires 16-byte-aligned per-token SF rows (`fp4_fp4_mega_moe` checks the weights the same way)
+    DG_HOST_ASSERT(hidden % 256 == 0 and intermediate_hidden % 256 == 0);
     const auto layout_info = build_symm_buffer_layout(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden, num_shared_experts, num_shared_experts > 0, true);
@@ -456,7 +460,7 @@ static void nvfp4_mega_moe(
                    activation_clamp, activation == "swiglustep", activation_alpha, activation_beta, fast_math,
                    l1_alpha_opt.has_value() ? l1_alpha_opt->const_data_ptr<float>() : nullptr, 1,
                    l2_alpha_opt.has_value() ? l2_alpha_opt->const_data_ptr<float>() : nullptr,
-                   l2_activation_scale, nullptr, use_x_scales, nullptr, 0.0f);
+                   l2_activation_scale, nullptr, use_x_scales, nullptr, 0.0f, false);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -647,7 +651,7 @@ static void fp4_fp4_mega_moe(
                    activation_clamp, false, 1.0f, 0.0f, fast_math,
                    l1_alphas_ptr, 2, l2_alphas_ptr,
                    1.0f, a2_scales_ptr, false,
-                   post_expert_norm_gamma_ptr, post_expert_norm_eps);
+                   post_expert_norm_gamma_ptr, post_expert_norm_eps, true);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -673,6 +677,15 @@ static int64_t get_block_m_for_nvfp4_mega_moe(
         nvfp4_mega::checked_int(num_ranks), nvfp4_mega::checked_int(num_experts),
         nvfp4_mega::checked_int(num_max_tokens_per_rank),
         nvfp4_mega::checked_int(num_tokens), nvfp4_mega::checked_int(num_topk));
+}
+
+static int64_t get_block_m_for_fp4_fp4_mega_moe(
+    int64_t num_ranks, int64_t num_experts, int64_t num_max_tokens_per_rank,
+    int64_t num_tokens, int64_t num_topk) {
+    return nvfp4_mega::get_block_m_for_nvfp4_mega_moe(
+        nvfp4_mega::checked_int(num_ranks), nvfp4_mega::checked_int(num_experts),
+        nvfp4_mega::checked_int(num_max_tokens_per_rank),
+        nvfp4_mega::checked_int(num_tokens), nvfp4_mega::checked_int(num_topk), true);
 }
 
 static std::tuple<int64_t, std::vector<int64_t>> get_symm_buffer_size_for_nvfp4_mega_moe(
@@ -789,6 +802,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(deep_gemm, m) {
     m.def("get_block_m_for_nvfp4_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_tokens, int num_topk) -> int");
     m.def("get_symm_buffer_size_for_nvfp4_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, int num_shared_experts=0, bool shared_bf16=False) -> (int, int[])");
     m.def("_slice_symm_buffer_for_nvfp4_mega_moe(Tensor(a) buffer, int[] layout_info) -> (Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a))");
+    m.def("get_block_m_for_fp4_fp4_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_tokens, int num_topk) -> int");
     m.def("get_symm_buffer_size_for_fp4_fp4_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, int num_shared_experts=0) -> (int, int[])");
     m.def("fp4_fp4_mega_moe(Tensor(a!) y, Tensor l1_weights_tuple, Tensor l1_weights_tuple_sf, Tensor l2_weights_tuple, Tensor l2_weights_tuple_sf, Tensor? shared_l1_weights_opt, Tensor? shared_l2_weights_opt, Tensor? x_bf16_opt, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, Tensor? l1_alphas_opt, Tensor? l2_alphas_opt, Tensor? a2_scales_opt, Tensor? post_expert_norm_gamma_opt, float post_expert_norm_eps, str weight_layout) -> ()");
     m.def("nvfp4_mega_moe(Tensor(a!) y, Tensor l1_weights_tuple, Tensor l1_weights_tuple_sf, Tensor l2_weights_tuple, Tensor l2_weights_tuple_sf, Tensor? shared_l1_weights_tuple_opt, Tensor? shared_l1_weights_tuple_opt_sf, Tensor? shared_l2_weights_tuple_opt, Tensor? shared_l2_weights_tuple_opt_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, Tensor? l1_alpha=None, Tensor? l2_alpha=None, float l2_activation_scale=1.0, bool use_x_scales=False, str activation='swiglu') -> ()");
@@ -798,6 +812,7 @@ STABLE_TORCH_LIBRARY_IMPL(deep_gemm, CompositeExplicitAutograd, m) {
     m.impl("get_token_alignment_for_nvfp4_mega_moe", TORCH_BOX(&deep_gemm::torch_registration::get_token_alignment_for_nvfp4_mega_moe));
     m.impl("get_block_m_for_nvfp4_mega_moe", TORCH_BOX(&deep_gemm::torch_registration::get_block_m_for_nvfp4_mega_moe));
     m.impl("get_symm_buffer_size_for_nvfp4_mega_moe", TORCH_BOX(&deep_gemm::torch_registration::get_symm_buffer_size_for_nvfp4_mega_moe));
+    m.impl("get_block_m_for_fp4_fp4_mega_moe", TORCH_BOX(&deep_gemm::torch_registration::get_block_m_for_fp4_fp4_mega_moe));
     m.impl("get_symm_buffer_size_for_fp4_fp4_mega_moe", TORCH_BOX(&deep_gemm::torch_registration::get_symm_buffer_size_for_fp4_fp4_mega_moe));
 }
 

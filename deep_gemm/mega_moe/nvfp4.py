@@ -189,8 +189,9 @@ class FP4SymmBuffer(SymmetricBuffer):
 
 def get_block_m_for_fp4_fp4_mega_moe(num_ranks: int, num_experts: int, num_max_tokens_per_rank: int,
                                      num_tokens: int, num_topk: int) -> int:
-    """The BLOCK_M of ``fp4_fp4_mega_moe``: the merged kernel's, as for ``nvfp4_mega_moe``."""
-    return _C.get_block_m_for_nvfp4_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_tokens, num_topk)
+    """The BLOCK_M of ``fp4_fp4_mega_moe``: ``nvfp4_mega_moe``'s, except for dev's B300 EP4 decode tuning."""
+    return _C.get_block_m_for_fp4_fp4_mega_moe(
+        num_ranks, num_experts, num_max_tokens_per_rank, num_tokens, num_topk)
 
 
 def fp4_fp4_mega_moe(y: torch.Tensor,
