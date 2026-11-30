@@ -729,7 +729,9 @@ def fp4_fp4_mega_moe(
     a2_scales_opt,
     post_expert_norm_gamma_opt,
     post_expert_norm_eps,
+    weight_layout='native',
 ):
+    """FP4 x FP4 on the NVFP4 kernel (``sm100_nvfp4_mega_moe``)."""
     return _torch_ops.fp4_fp4_mega_moe(
         y,
         l1_weights_tuple[0],
@@ -755,59 +757,12 @@ def fp4_fp4_mega_moe(
         a2_scales_opt,
         post_expert_norm_gamma_opt,
         post_expert_norm_eps,
+        weight_layout,
     )
 
 
-def fp4_fp4_mega_moe_trtllm(
-    y,
-    l1_weights_tuple,
-    l2_weights_tuple,
-    shared_l1_weights_opt,
-    shared_l2_weights_opt,
-    x_bf16_opt,
-    cumulative_local_expert_recv_stats,
-    sym_buffer,
-    sym_buffer_ptrs,
-    rank_idx,
-    num_max_tokens_per_rank,
-    num_experts,
-    num_topk,
-    recipe,
-    activation,
-    activation_clamp_opt,
-    fast_math,
-    l1_alphas_opt,
-    l2_alphas_opt,
-    a2_scales_opt,
-    post_expert_norm_gamma_opt,
-    post_expert_norm_eps,
-):
-    return _torch_ops.fp4_fp4_mega_moe_trtllm(
-        y,
-        l1_weights_tuple[0],
-        l1_weights_tuple[1],
-        l2_weights_tuple[0],
-        l2_weights_tuple[1],
-        shared_l1_weights_opt,
-        shared_l2_weights_opt,
-        x_bf16_opt,
-        cumulative_local_expert_recv_stats,
-        sym_buffer,
-        sym_buffer_ptrs,
-        rank_idx,
-        num_max_tokens_per_rank,
-        num_experts,
-        num_topk,
-        list(recipe),
-        activation,
-        activation_clamp_opt,
-        fast_math,
-        l1_alphas_opt,
-        l2_alphas_opt,
-        a2_scales_opt,
-        post_expert_norm_gamma_opt,
-        post_expert_norm_eps,
-    )
+def fp4_fp4_mega_moe_trtllm(*args):
+    return fp4_fp4_mega_moe(*args, weight_layout='trtllm')
 
 
 use_deterministic_algorithms = _torch_ops.use_deterministic_algorithms
@@ -921,6 +876,32 @@ def get_symm_buffer_size_for_nvfp4_mega_moe(
         intermediate_hidden,
         num_shared_experts,
         shared_bf16,
+    )
+
+    def slice_input_buffers(buffer):
+        return _torch_ops._slice_symm_buffer_for_nvfp4_mega_moe(buffer, layout_info)
+
+    return num_bytes, slice_input_buffers
+
+
+def get_symm_buffer_size_for_fp4_fp4_mega_moe(
+    num_ranks,
+    num_experts,
+    num_max_tokens_per_rank,
+    num_topk,
+    hidden,
+    intermediate_hidden,
+    num_shared_experts=0,
+):
+    """The buffer of ``fp4_fp4_mega_moe``: the NVFP4 layout with BF16 shared experts and the post-expert norm partials."""
+    num_bytes, layout_info = _torch_ops.get_symm_buffer_size_for_fp4_fp4_mega_moe(
+        num_ranks,
+        num_experts,
+        num_max_tokens_per_rank,
+        num_topk,
+        hidden,
+        intermediate_hidden,
+        num_shared_experts,
     )
 
     def slice_input_buffers(buffer):
@@ -1072,6 +1053,7 @@ _PUBLIC_API = [
     'get_token_alignment_for_nvfp4_mega_moe',
     'get_block_m_for_nvfp4_mega_moe',
     'get_symm_buffer_size_for_nvfp4_mega_moe',
+    'get_symm_buffer_size_for_fp4_fp4_mega_moe',
     'nvfp4_mega_moe',
     'bf16_mega_gate',
     # FP8/FP4 GEMMs

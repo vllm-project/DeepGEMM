@@ -76,6 +76,36 @@ CUTLASS_DEVICE float get_scale(const float& sum_sq, const float& eps, const floa
     return rsqrtf(sum_sq / static_cast<float>(kHidden) + eps) * topk_weight;
 }
 
+// Combine: lane `i < kNumTopk` gets slot `i`'s scale (`get_scale` with its `topk_weight`), other lanes keep their
+// `topk_weight`. Slots outside `slot_mask` (a warp-uniform mask) are not read. Every slot's partial loads are issued
+// before the warp reductions, so their latencies overlap
+template <uint32_t kHidden, uint32_t kNumTopk, typename norm_buffer_t>
+CUTLASS_DEVICE float get_slot_scales(const norm_buffer_t& norm_buffer, const uint32_t& token_idx,
+                                     const uint32_t& slot_mask, const float& topk_weight, const float& eps,
+                                     const uint32_t& lane_idx) {
+    constexpr uint32_t kNumPartialsPerLane = math::constexpr_ceil_div(kNumPartials<kHidden>, 32u);
+    float sum_sq[kNumTopk];
+    #pragma unroll
+    for (uint32_t i = 0; i < kNumTopk; ++ i) {
+        const auto partials = norm_buffer.get_rank_buffer(i).get_data_buffer(token_idx).template get_base_ptr<float>();
+        sum_sq[i] = 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0; j < kNumPartialsPerLane; ++ j) {
+            const uint32_t tile_idx = j * 32 + lane_idx;
+            if (((slot_mask >> i) & 1) and tile_idx < kNumPartials<kHidden>)
+                sum_sq[i] += partials[tile_idx];
+        }
+    }
+    float scale = topk_weight;
+    #pragma unroll
+    for (uint32_t i = 0; i < kNumTopk; ++ i) {
+        const float slot_sum_sq = math::warp_reduce_sum<32>(sum_sq[i]);
+        if (lane_idx == i)
+            scale = get_scale<kHidden>(slot_sum_sq, eps, topk_weight);
+    }
+    return scale;
+}
+
 // Combine: `gamma` is shared by all slots, so it multiplies the reduced FP32 sum of two columns once
 CUTLASS_DEVICE float2 apply_gamma(const float2& value, const float* gamma) {
     return __fmul2_rn(value, __ldg(reinterpret_cast<const float2*>(gamma)));

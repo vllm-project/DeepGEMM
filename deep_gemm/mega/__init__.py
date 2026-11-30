@@ -6,8 +6,8 @@ from ..mega_moe.compat import (
     fp8_fp4_mega_moe,
     bf16_mega_moe,
 )
+from ..mega_moe.nvfp4 import fp4_fp4_mega_moe
 from ..mega_moe.inference import (
-    fp4_fp4_mega_moe,
     requantize_fp8_weights_for_sm90_mega_moe,
     transform_fp8_block_sf_for_sm90_mega_moe,
     relayout_fp4_weights_for_sm90_mega_moe,
