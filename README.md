@@ -116,7 +116,7 @@ For more details and the paged version `fp8_fp4_paged_mqa_logits`, please refer 
 
 #### Mega MoE inference
 
-Mega MoE fuses and overlaps EP dispatch, linear 1 and linear 2, a gated activation, and EP combine into a single mega-kernel, overlapping NVLink communication and tensor core computation. It requires multi-process launch with symmetric memory. FP8 inputs with FP8/FP4 weights: `x` and each weight are `(data, sf)` tuples; the caller allocates `y` (BF16, or FP32 on SM100, optionally with a fused RMSNorm via `rms_weights` / `rms_eps`). The pre-`_inference` names (`get_symm_buffer_for_mega_moe`, `transform_weights_for_mega_moe`, `fp8_fp4_mega_moe`, `bf16_mega_moe`, `SymmBuffer`) remain as aliases.
+Mega MoE fuses and overlaps EP dispatch, linear 1 and linear 2, a gated activation, and EP combine into a single mega-kernel, overlapping NVLink communication and tensor core computation. It requires multi-process launch with symmetric memory. FP8 inputs with FP8/FP4 weights: `x` and each weight are `(data, sf)` tuples; the caller allocates `y` (BF16, or FP32 on SM100, optionally with a fused RMSNorm via `rms_weights` / `rms_eps`). The `_inference` names are upstream's SM100 API. The legacy names (`SymmBuffer`, `get_symm_buffer_for_mega_moe`, `get_block_m_for_mega_moe`, `transform_weights_for_mega_moe`, `fp8_fp4_mega_moe`, `bf16_mega_moe`, `fp4_fp4_mega_moe`) take the same arguments plus the fork's: they also run SM90, FP4 x FP4 (`mma_type='fp4xfp4'`), and BF16 with the post-expert norm or TRT-LLM weights (`post_expert_norm_gamma`, `weight_layout='trtllm'`). See [Mega MoE: upstream files and fork files](AI/mega-moe-fork.md).
 
 ```python
 buffer = deep_gemm.get_symm_buffer_for_mega_moe_inference(
@@ -150,15 +150,16 @@ branch unchanged, matching an unset `situ_linear_beta` in FlashInfer.
 `activation_alpha` must be positive, and `activation_clamp` applies only to
 SwiGLU.
 
-On SM90, `fp8_fp4_mega_moe_inference` takes FP4 or FP8 routed weights (`mma_type='fp8xfp4'` or `'fp8xfp8'`) with `swiglu` or `swiglustep` only.
+On SM90, `fp8_fp4_mega_moe` takes FP4 or FP8 routed weights (`mma_type='fp8xfp4'` or `'fp8xfp8'`) with `swiglu` or `swiglustep` only.
 Its recipe is `(1, 1, 128)`, the default there: `buffer.x_sf` holds one FP32 scale `amax / 448` per 128 channels, as the bits of each word.
 FP8 routed and shared weights take `float32` 128x128 block scales, `[E, N / 128, K / 128]`, through `transform_weights_for_mega_moe`.
 `transform_weights_for_mega_moe` also re-encodes the weights and SF for SM90, first raises FP4 groups more than 11 exponents below their row maximum (re-rounding their codes), then asserts that the SF exponents of each FP4 weight row span at most 11; 32-element groups with all-zero codes are exempt (without the weights, only 128-channel blocks whose 4 exponents are all 0), and rows with a maximum exponent below 7 (such as zero padding) get a zero scale.
 
-For the full example with multi-process setup and benchmarking, please refer to `tests/test_mega_moe_inference.py`.
+For the full example with multi-process setup and benchmarking, please refer to `tests/test_mega_moe_inference.py` (the `_inference` names) and `tests/test_mega_moe_ext.py` (the legacy names, every kernel they run).
 
 For native NVFP4 routed experts with fused MXFP8 or BF16 shared experts, use
-`NVFP4SymmBuffer(...)` and `deep_gemm.nvfp4_mega_moe`.
+`NVFP4SymmBuffer(...)` and `deep_gemm.nvfp4_mega_moe`; `deep_gemm.fp4_fp4_mega_moe` runs the same kernel with
+per-expert gate/up and down-projection input scales, the post-expert norm and TRT-LLM weights.
 Set `shared_dtype=torch.bfloat16` on the buffer for BF16 shared experts.
 See [NVFP4 MegaMoE](AI/nvfp4-mega-moe.md) for scale layouts, global scales,
 and the MiniMax M3 correctness/performance sweep in `tests/test_nvfp4_mega_moe.py`.

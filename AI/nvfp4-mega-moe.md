@@ -12,7 +12,17 @@ The host API, buffer layout, tuning heuristics, PTX helper, Python buffer/API,
 and quantization utilities also live in dedicated NVFP4 files. The existing
 MegaMoE API, heuristics, layout, Python module, and math/PTX helpers remain
 unchanged from upstream. Integration only adds native registration and Python
-exports, so upstream rebases do not have to merge NVFP4 branches into those files.
+exports, so upstream rebases do not have to merge NVFP4 branches into those files
+(see [Mega MoE: upstream files and fork files](mega-moe-fork.md)).
+
+The same kernel also runs `deep_gemm.fp4_fp4_mega_moe` (see [FP4 x FP4 API](#fp4-x-fp4-api)), with
+the fork-only headers it shares with the fork BF16 kernel:
+
+- `deep_gemm/include/deep_gemm/scheduler/mega_moe/decode_shaped.cuh`: upstream's scheduler with the
+  decode-shaped L1 rule below
+- `deep_gemm/include/deep_gemm/epilogue/post_expert_norm.cuh`: the post-expert norm
+- `deep_gemm/include/deep_gemm/layout/trtllm_weights.cuh` and `csrc/jit_kernels/impls/trtllm_weights.hpp`:
+  TRT-LLM weights
 
 Routed GEMMs use native `tcgen05.mma.kind::mxf4nvf4.block_scale.block16`:
 packed E2M1 operands and E4M3 block scales. Shared GEMMs use MXFP8 E4M3 operands
@@ -184,3 +194,30 @@ multi-node launches using the repository's `init_dist` convention: `WORLD_SIZE`
 is the number of nodes, `RANK` is the node index, and `--num-processes` is the
 number of local GPU workers. JSON records the resulting global world size,
 rank/host/GPU identities, source hashes, and Slurm job ID.
+
+## FP4 x FP4 API
+
+`deep_gemm.fp4_fp4_mega_moe` is the second API of this kernel, for checkpoints with per-projection global scales
+(e.g. modelopt NVFP4) and Muse Spark. Its buffer is `deep_gemm.SymmBuffer(..., mma_type='fp4xfp4')`, an
+`FP4SymmBuffer` (`x` as packed `uint8`, `x_sf` with 4 E4M3 per `int`, `topk_idx`, `topk_weights`); it has room for
+the post-expert norm partials, and fits inside the `bf16xbf16` buffer of the same shape (`base=`). Compared with
+`nvfp4_mega_moe`, it takes:
+
+- `l1_alphas`: FP32 `(num_local_experts, 2)` gate and up scales, multiplied before BF16 rounding and the activation
+  (`nvfp4_mega_moe`'s `(num_local_experts, )` `l1_alpha` scales both)
+- `a2_scales`: FP32 `(num_local_experts, )` down-projection input scales (modelopt's `input_scale`): the
+  intermediate quantization divides by them and the kernel folds them into the L2 alpha (`nvfp4_mega_moe` takes one
+  `l2_activation_scale`, already folded into `l2_alpha` by the caller)
+- BF16 shared experts with `x_bf16`, the caller's BF16 input (instead of a copy into the buffer)
+- `post_expert_norm_gamma` / `post_expert_norm_eps`: every routed expert's output is RMS-normalized before the top-k
+  weighted reduction (no shared experts)
+- `weight_layout='trtllm'`: TRT-LLM's shuffled `[up; gate]` weights and block-swizzled scales (hidden sizes
+  divisible by 256, the post-expert norm, no shared experts); bitwise equal to the same weights in the native layout
+- SwiGLU with `activation_clamp` only (`activation_alpha = 1`, `activation_beta = 0`)
+
+The routed top-k weight is applied in FP32 in the combine, as for `nvfp4_mega_moe`. Before the merge, FP4 x FP4 ran
+its own kernel, which applied it in the L2 epilogue, before BF16 rounding (outputs differ by up to about 3e-3
+relative L2). That kernel also produced wrong outputs with a BF16 shared expert from about 512 tokens per rank.
+`tests/test_fp4_fp4_mega_moe.py` checks the API against a reference, and `tests/diff_nvfp4_mega_moe_vs_dev.py`
+compares both APIs with another build.
+

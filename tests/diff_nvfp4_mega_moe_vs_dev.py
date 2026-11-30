@@ -8,6 +8,8 @@ so that two builds (e.g. `dev`, with two NVFP4 kernels, and the merged kernel) c
 
 Within a run, FP4 x FP4 with TRT-LLM weights (prepared with FlashInfer, as vLLM does) must be bitwise equal to the
 same weights in the native layout, and relaunches must be bitwise equal. Uses only API names that both builds provide.
+With `--graph-replays N`, each case is also replayed N times from a CUDA graph; every replay must give the eager output
+and leave the workspace signals zero, which lets other kernels share the allocation.
 """
 import argparse
 import glob
@@ -66,7 +68,36 @@ def to_trtllm_fp4_weights(w1, w1_sf, w2, w2_sf, hidden, intermediate):
             (out[2].view(torch.int8), out[3].view(torch.int32).view(num_experts, hidden, intermediate // 64)))
 
 
-def run_case(name, num_tokens, rank, num_ranks, group):
+def get_num_signal_bytes(buf, num_ranks) -> int:
+    # The workspace is `MegaMoESignals` followed by the pool's 12-byte `TokenSrcMetadata`, before the input tokens
+    num_experts_per_rank = buf.num_experts // num_ranks
+    num_pool_tokens = num_ranks * buf.num_max_tokens_per_rank * min(buf.num_topk, num_experts_per_rank) + \
+        num_experts_per_rank * (240 - 1)
+    num_pool_tokens = (num_pool_tokens + 1919) // 1920 * 1920
+    return (buf.x.data_ptr() - buf.buffer.data_ptr() - num_pool_tokens * 12) // 128 * 128
+
+
+def replay_and_check_signals(name, num_tokens, buf, run, y, expected, rank, num_ranks, num_replays):
+    # Persistent grid-sync and NVLink barrier counters (28 bytes) may stay non-zero
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for i in range(num_replays):
+        graph.replay()
+        torch.cuda.synchronize()
+        dist.barrier()
+        signals = buf.buffer[28:get_num_signal_bytes(buf, num_ranks)]
+        num_dirty = signals.count_nonzero().item()
+        if num_dirty:
+            offsets = (signals != 0).nonzero().flatten() + 28
+            print(f'DIRTY {name}/T{num_tokens} rank={rank} replay={i} n={num_dirty} '
+                  f'first={offsets[:24].tolist()} last={offsets[-8:].tolist()}', flush=True)
+        assert num_dirty == 0, f'{name}/{num_tokens}: rank {rank} has dirty signals after replay {i}'
+        assert torch.equal(y, expected), f'{name}/{num_tokens}: replay {i} differs from the eager launch'
+    del graph
+
+
+def run_case(name, num_tokens, rank, num_ranks, group, num_graph_replays=0):
     api, hidden, intermediate, num_experts_per_rank, num_topk, num_shared, opts = CASES[name]
     num_experts = num_experts_per_rank * num_ranks
     torch.manual_seed(1000 * rank + num_tokens)
@@ -141,6 +172,8 @@ def run_case(name, num_tokens, rank, num_ranks, group):
         outputs['y'] = y.clone()
         run()
         assert torch.equal(outputs['y'], y), f'{name}/{num_tokens}: relaunch not bit-identical'
+        if num_graph_replays:
+            replay_and_check_signals(name, num_tokens, buf, run, y, outputs['y'], rank, num_ranks, num_graph_replays)
     else:
         buf = deep_gemm.get_symm_buffer_for_mega_moe(group, num_experts, max(num_tokens, 1), num_topk, hidden, intermediate,
                                                      num_shared_experts=num_shared, mma_type='fp4xfp4')
@@ -154,14 +187,17 @@ def run_case(name, num_tokens, rank, num_ranks, group):
             buf.topk_idx[:num_tokens].copy_(topk_idx)
             buf.topk_weights[:num_tokens].copy_(topk_weights)
             y = torch.empty_like(x)
-            deep_gemm.fp4_fp4_mega_moe(
+            run = lambda: deep_gemm.fp4_fp4_mega_moe(
                 y=y, l1_weights=l1, l2_weights=l2, sym_buffer=buf,
                 shared_l1_weights=shared_transformed[0], shared_l2_weights=shared_transformed[1],
                 x_bf16=x if num_shared else None,
                 activation_clamp=10.0, fast_math=True,
                 l1_alphas=alphas[0], l2_alphas=alphas[1], a2_scales=a2_scales,
                 post_expert_norm_gamma=gamma, post_expert_norm_eps=1e-6, weight_layout=layout)
-            outputs['y' if layout == 'native' else 'y_trtllm'] = y
+            run()
+            outputs['y' if layout == 'native' else 'y_trtllm'] = y.clone()
+            if num_graph_replays:
+                replay_and_check_signals(name, num_tokens, buf, run, y, y.clone(), rank, num_ranks, num_graph_replays)
         if 'y_trtllm' in outputs:
             assert torch.equal(outputs['y'], outputs['y_trtllm']), f'{name}/{num_tokens}: TRT-LLM layout differs from native'
     buf.destroy()
@@ -173,7 +209,7 @@ def run(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     for name in args.cases:
         tokens = [t for t in args.tokens if not (name == 'fp4_bf16_shared' and t > 256)]
         for num_tokens in tokens:
-            outputs = run_case(name, num_tokens, rank, num_ranks, group)
+            outputs = run_case(name, num_tokens, rank, num_ranks, group, args.graph_replays)
             for key, value in outputs.items():
                 torch.save(value.cpu(), os.path.join(args.out, f'{name}-T{num_tokens}-{key}-r{rank}.pt'))
             dist.barrier()
@@ -206,6 +242,8 @@ if __name__ == '__main__':
     parser.add_argument('--tokens', type=int, nargs='+', default=[1, 37, 256, 1024])
     parser.add_argument('--cases', nargs='+', default=list(CASES))
     parser.add_argument('--out', type=str, default=None)
+    parser.add_argument('--graph-replays', type=int, default=0,
+                        help='Also replay each case from a CUDA graph, checking outputs and workspace signals')
     parser.add_argument('--compare', nargs=2, default=None)
     args = parser.parse_args()
     if args.compare:
