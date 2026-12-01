@@ -120,47 +120,32 @@ weights exceed one (for example, a routed scaling factor folded into them).
 This is a layer kernel; it does not compute routing scores or load model
 checkpoints. NVFP4 SiTU is not implemented.
 
-## Verification and timing
+## Verification
 
-`tests/test_nvfp4_mega_moe.py` provides correctness checks and optional CUDA
-event timing. Generated measurements and benchmark artifacts are not checked
-into the repository. Multi-node runs require a common NVLink fabric domain
-and an extension built for the allocated machines.
-
-The benchmark defaults to MiniMax M3's H=6144, I=3072, 128 routed experts,
-top-4, one shared expert, SwiGLU alpha=1.702, beta=1, clamp=7, and routing
-weights normalized to sum to 2. Dimensions, alpha, clamp, and routing factor
-follow the [published model configuration](https://huggingface.co/MiniMaxAI/MiniMax-M3-MXFP8/blob/main/config.json);
-the benchmark explicitly sets beta to 1.
-Inputs and weights are synthetic, seeded BF16 tensors quantized to the requested
-formats. These are layer microbenchmarks, not end-to-end model evaluations.
+`tests/test_nvfp4_mega_moe.py` checks `nvfp4_mega_moe` (`--mma-type nvfp4`) and `fp4_fp4_mega_moe`
+(`--mma-type fp4xfp4`) against a PyTorch reference, laid out as upstream's `tests/test_mega_moe_inference.py`. The
+reference decodes the FP4/FP8 operands, runs FP32 GEMMs, and reproduces the BF16 roundings, the L2 input
+requantization, the activation, the routing, the post-expert norm and the shared expert. Each rank's experts run on
+every rank's tokens. The test checks expert counts, finite outputs, bit-identical relaunches, TRT-LLM weights
+bitwise against native ones, and a relative L2 error below 5e-3 (2e-2 for every row). Multi-node runs require a
+common NVLink fabric domain and an extension built for the allocated machines.
 
 ```bash
-PYTHONPATH=. python tests/test_nvfp4_mega_moe.py --benchmark \
-  --output benchmarks/minimax_m3_nvfp4_ep1.json
-PYTHONPATH=. python tests/test_nvfp4_mega_moe.py --num-processes 4 --benchmark \
-  --output benchmarks/minimax_m3_nvfp4_ep4.json
+# MiniMax M3 shapes, MXFP8 shared expert, per-expert alphas and an L2 activation scale
+PYTHONPATH=. python tests/test_nvfp4_mega_moe.py --num-processes 4 --num-max-tokens-per-rank 1024 \
+  --hidden 6144 --intermediate-hidden 3072 --num-experts 128 --num-topk 4 --num-shared-experts 1 \
+  --activation-alpha 1.702 --activation-beta 1 --activation-clamp 7 --alphas 1 --l2-input-scales 1
+# FP4 x FP4 with per-expert scales, the post-expert norm and TRT-LLM weights (needs FlashInfer)
+PYTHONPATH=. python tests/test_nvfp4_mega_moe.py --num-processes 4 --mma-type fp4xfp4 --num-max-tokens-per-rank 1024 \
+  --alphas 1 --l2-input-scales 1 --post-expert-norm 1 --weight-layout trtllm
 ```
 
-The default sweep is M=1,2,4,...,8192 **per rank**. The timed interval contains
-one complete fused kernel, including dispatch and combine. Weight preparation,
-input quantization/copies, buffer allocation, and routing are excluded. CUDA
-graphs remove host launch gaps; external CUDA events bracket each invocation.
-A 256 MiB cache flush precedes each measurement outside its event interval.
-Three measured graph replays of ten invocations produce 30 samples per point.
-`--warm-cache` disables the flush. JSON retains all samples, reference errors,
-per-rank results, source hashes, and software versions.
-
-Correctness uses decoded FP4/FP8 operands and independent FP32 GEMMs, reproducing
-BF16 boundaries, quantization, activation, routing, and shared output addition.
-It checks expert counts, finite outputs, repeated launches, and relative L2 error
-below 0.005. `--masked`, `--shared-experts`, and global-scale options exercise
-additional cases. `--skip-check` is for repeated performance tuning only.
+## Tuning
 
 `DG_NVFP4_MOE_BLOCK_M` and `DG_NVFP4_MOE_BLOCK_K` override tile selection for
 tuning. Supported M tiles are 16, 32, 64, 128, 192, 240; K is 128 or 256.
 They affect NVFP4 only, and the M override is reflected by the shared-SF
-layout query. `--num-sms` controls the existing DeepGEMM SM limit.
+layout query.
 
 The BF16 shared specialization uses half the routed K tile per pipeline stage,
 so BF16 storage does not reduce the number of routed pipeline stages. Shared
@@ -189,12 +174,6 @@ Each launch also selects three kernel variants. None changes the output bits:
 `DG_NVFP4_MOE_DECODE_SHAPED` set to 0 or 1 override these choices for tuning.
 `DG_PRINT_CONFIGS=1` prints the selection.
 
-The test harness supports `--shared-dtype bf16`, `--routing-scale`, and
-multi-node launches using the repository's `init_dist` convention: `WORLD_SIZE`
-is the number of nodes, `RANK` is the node index, and `--num-processes` is the
-number of local GPU workers. JSON records the resulting global world size,
-rank/host/GPU identities, source hashes, and Slurm job ID.
-
 ## FP4 x FP4 API
 
 `deep_gemm.fp4_fp4_mega_moe` is the second API of this kernel, for checkpoints with per-projection global scales
@@ -218,6 +197,5 @@ the post-expert norm partials, and fits inside the `bf16xbf16` buffer of the sam
 The routed top-k weight is applied in FP32 in the combine, as for `nvfp4_mega_moe`. Before the merge, FP4 x FP4 ran
 its own kernel, which applied it in the L2 epilogue, before BF16 rounding (outputs differ by up to about 3e-3
 relative L2). That kernel also produced wrong outputs with a BF16 shared expert from about 512 tokens per rank.
-`tests/test_fp4_fp4_mega_moe.py` checks the API against a reference, and `tests/diff_nvfp4_mega_moe_vs_dev.py`
-compares both APIs with another build.
+`tests/test_nvfp4_mega_moe.py --mma-type fp4xfp4` checks this API against the reference.
 

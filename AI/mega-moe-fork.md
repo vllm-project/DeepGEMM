@@ -49,11 +49,8 @@ Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 | `csrc/jit_kernels/heuristics/mega_moe_sm90.hpp`, `csrc/apis/sm90_mega_moe.hpp`, `deep_gemm/mega_moe/sm90.py` | SM90 heuristics, sizing, slicing and launch (ops `*_sm90_mega_moe`), and the SM90 weight transforms. `apis/sm90_mega_moe.hpp` includes the heuristics before the frozen launcher, which expects them |
 | `deep_gemm/mega/__init__.py`, `deep_gemm/mega/nvfp4.py` | The pre-`mega_moe` package names, re-exporting the legacy names |
 | `deep_gemm/mega_moe/ext.py`, the Mega MoE part of `deep_gemm/_C.py` | The legacy names and their dispatch (below) |
-| `tests/test_mega_moe_ext.py` | dev's test (emulated reference, sweeps, routing variants, SM90, post-norm) through the legacy names |
-| `tests/test_mega_moe_block_config.py`, `tests/bench_mega_moe_cudagraph.py` | The tile choices of the legacy `get_block_m_for_mega_moe` (FP4 x FP4's B300 decode tile, buffer alignment), and a CUDA-graph benchmark of `fp8_fp4_mega_moe` / `fp4_fp4_mega_moe` |
-| `tests/test_mega_moe_share_base.py` | One symmetric allocation shared by every SM100 kernel, as vLLM does |
-| `tests/test_mega_moe_api_compat.py` | The legacy names' signatures (as on dev) and dispatch rules, on the CPU |
-| `tests/test_nvfp4_mega_moe.py`, `tests/test_fp4_fp4_mega_moe.py`, `tests/diff_nvfp4_mega_moe_vs_dev.py` (also `--graph-replays` signal checks), `tests/test_bf16_mega_moe_trtllm.py`, `tests/test_mega_moe_transform.py` | The fork kernels' tests |
+| `tests/test_mega_moe_ext.py` | The legacy names against a PyTorch reference, laid out as `test_mega_moe_inference.py`: FP8 on upstream's SM100 kernels and the SM90 kernel, BF16 on the fork BF16 kernel (post-expert norm, TRT-LLM weights) |
+| `tests/test_nvfp4_mega_moe.py` | Both APIs of the NVFP4 kernel against a PyTorch reference, laid out as `test_mega_moe_inference.py` |
 
 ## Names and dispatch
 
@@ -80,5 +77,5 @@ buffers of different kernels can alias one allocation (`base=`) when they run on
    BF16 kernel, `sm100_nvfp4_mega_moe` its FP8 kernel's protocol, and `DecodeShapedMegaMoEScheduler`
    re-implements upstream's `get_next_task()` and `mainloop()`.
 3. Keep the SM90 files byte-identical.
-4. Run `tests/test_mega_moe_api_compat.py`, `tests/test_mega_moe_ext.py`, `tests/test_mega_moe_share_base.py`, the
-   fork kernels' tests, and the perf comparison against the previous `dev`.
+4. Run `tests/test_mega_moe_inference.py`, `tests/test_mega_moe_ext.py`, `tests/test_nvfp4_mega_moe.py`, and the
+   perf comparison against the previous `dev`.

@@ -155,14 +155,14 @@ Its recipe is `(1, 1, 128)`, the default there: `buffer.x_sf` holds one FP32 sca
 FP8 routed and shared weights take `float32` 128x128 block scales, `[E, N / 128, K / 128]`, through `transform_weights_for_mega_moe`.
 `transform_weights_for_mega_moe` also re-encodes the weights and SF for SM90, first raises FP4 groups more than 11 exponents below their row maximum (re-rounding their codes), then asserts that the SF exponents of each FP4 weight row span at most 11; 32-element groups with all-zero codes are exempt (without the weights, only 128-channel blocks whose 4 exponents are all 0), and rows with a maximum exponent below 7 (such as zero padding) get a zero scale.
 
-For the full example with multi-process setup and benchmarking, please refer to `tests/test_mega_moe_inference.py` (the `_inference` names) and `tests/test_mega_moe_ext.py` (the legacy names, every kernel they run).
+For the full example with multi-process setup and benchmarking, please refer to `tests/test_mega_moe_inference.py` (the `_inference` names); `tests/test_mega_moe_ext.py` checks the legacy names against a PyTorch reference.
 
 For native NVFP4 routed experts with fused MXFP8 or BF16 shared experts, use
 `NVFP4SymmBuffer(...)` and `deep_gemm.nvfp4_mega_moe`; `deep_gemm.fp4_fp4_mega_moe` runs the same kernel with
 per-expert gate/up and down-projection input scales, the post-expert norm and TRT-LLM weights.
 Set `shared_dtype=torch.bfloat16` on the buffer for BF16 shared experts.
 See [NVFP4 MegaMoE](AI/nvfp4-mega-moe.md) for scale layouts, global scales,
-and the MiniMax M3 correctness/performance sweep in `tests/test_nvfp4_mega_moe.py`.
+and the correctness test of both APIs in `tests/test_nvfp4_mega_moe.py`.
 
 #### Utilities
 
