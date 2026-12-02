@@ -499,6 +499,38 @@ def fp8_fp4_mega_moe_inference(
     )
 
 
+def get_symm_buffer_size_for_fp8_fp4_mega_moe_ext(
+    num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+    mma_type, activation, num_shared_experts, shared_bf16, with_post_expert_norm,
+):
+    num_bytes, layout_info = _torch_ops.get_symm_buffer_size_for_fp8_fp4_mega_moe_ext(
+        num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+        mma_type, activation, num_shared_experts, shared_bf16, with_post_expert_norm)
+
+    def slice_input_buffers(buffer):
+        return _torch_ops._slice_symm_buffer_for_fp8_fp4_mega_moe_ext(buffer, layout_info, shared_bf16)
+
+    return num_bytes, slice_input_buffers
+
+
+def fp8_fp4_mega_moe_ext(
+    y, l1_weights, l2_weights, shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats,
+    sym_buffer, sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank, num_experts, num_topk, recipe,
+    activation, activation_clamp, fast_math, activation_alpha, activation_beta, rms_weights, rms_eps,
+    post_expert_norm_scales, post_expert_norm_eps, x_bf16,
+):
+    def split_shared(weights):
+        if isinstance(weights, tuple):
+            return weights
+        return weights, None
+
+    return _torch_ops.fp8_fp4_mega_moe_ext(
+        y, *l1_weights, *l2_weights, *split_shared(shared_l1_weights), *split_shared(shared_l2_weights),
+        cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank,
+        num_experts, num_topk, list(recipe), activation, activation_clamp, fast_math, activation_alpha,
+        activation_beta, rms_weights, rms_eps, post_expert_norm_scales, post_expert_norm_eps, x_bf16)
+
+
 # Fork: the SM90 kernel on its frozen layout (see `AI/mega-moe-fork.md`)
 def get_symm_buffer_size_for_sm90_mega_moe(
     num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,

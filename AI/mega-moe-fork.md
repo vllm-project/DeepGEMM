@@ -39,7 +39,8 @@ Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 | File | What it adds |
 | --- | --- |
 | `impls/sm100_bf16_mega_moe_ext.cuh`, `csrc/jit_kernels/impls/sm100_bf16_mega_moe_ext.hpp`, `csrc/apis/bf16_mega_moe_ext.hpp` | `sm100_bf16_mega_moe_ext`: upstream's BF16 kernel plus barrier-free dispatch (the last SM to count an expert publishes its count), direct coalesced combine stores, the post-expert norm and TRT-LLM weights. Op `bf16_mega_moe_ext(..., weight_layout)`, behind every legacy `bf16_mega_moe` call |
-| `layout/mega_moe_ext.cuh` | `layout::inference::ext::MegaMoEExtBuffer`: upstream's `MegaMoEBuffer` plus the post-expert norm partials; `get_symm_buffer_ext_bytes_for_bf16_mega_moe` is its extra size |
+| `impls/sm100_fp8_fp4_mega_moe_ext.cuh`, `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe_ext.hpp`, `csrc/jit_kernels/heuristics/fp8_fp4_mega_moe_ext.hpp`, `csrc/apis/fp8_fp4_mega_moe_ext.hpp`, `scheduler/mega_moe/fp8_fp4_ext.cuh` | The SM100 FP8/FP4 extension for ReLU², per-expert output RMSNorm and BF16 shared experts behind the legacy API |
+| `layout/mega_moe_ext.cuh` | `MegaMoEExtBuffer`: upstream's `MegaMoEBuffer` with optional post-expert norm partials and a BF16 shared L2 buffer on the FP8/FP4 extension |
 | `impls/sm100_nvfp4_mega_moe.cuh`, `layout/nvfp4_mega_moe.cuh`, `csrc/jit_kernels/{impls,heuristics}/*nvfp4_mega_moe.hpp`, `csrc/apis/nvfp4_mega_moe.hpp`, `deep_gemm/mega_moe/nvfp4.py` | The NVFP4 kernel behind both `nvfp4_mega_moe` (`NVFP4SymmBuffer`) and `fp4_fp4_mega_moe` (`FP4SymmBuffer`): packed E2M1 with per-16 E4M3 scales, MXFP8 or BF16 shared experts (from the buffer, or from the caller's `x_bf16`), per-expert gate/up L1 alphas, per-expert L2 input scales folded in by the kernel, per-token input scales, the post-expert norm, TRT-LLM weights; for the FP4 x FP4 API only, dev's B300 EP4 decode tile (`get_block_m_for_fp4_fp4_mega_moe`). See [NVFP4 MegaMoE](nvfp4-mega-moe.md) |
 | `deep_gemm/include/deep_gemm/ptx/nvfp4.cuh`, `deep_gemm/utils/nvfp4.py` | NVFP4 PTX helpers of the NVFP4 kernel, and NVFP4 quantization utilities for callers and tests |
 | `scheduler/mega_moe/decode_shaped.cuh` | `DecodeShapedMegaMoEScheduler`: upstream's scheduler with the NVFP4 kernel's decode-shaped L1 rule (small tiles without ring reuse claim every L1 task before L2 tasks) |
@@ -64,6 +65,7 @@ Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
   - `bf16_mega_moe`: the fork BF16 kernel, with or without its features. Without the barrier-free dispatch, upstream's
     BF16 kernel is up to 1.1x slower at small batches on 32 ranks. The BF16 buffer of the legacy names has room for the
     norm partials;
+  - SM100 FP8/FP4 with `relu2` or per-expert output RMSNorm: the fork FP8/FP4 kernel;
   - otherwise (FP8 on SM100) upstream's kernels.
 - `nvfp4_mega_moe` / `NVFP4SymmBuffer` / `get_block_m_for_nvfp4_mega_moe` are fork-only names.
 
@@ -74,7 +76,8 @@ buffers of different kernels can alias one allocation (`base=`) when they run on
 
 1. Copy upstream's versions of the files under "The exactness rule" and re-apply the four kinds of hunks.
 2. Port upstream's kernel changes to the fork kernels where they apply: `sm100_bf16_mega_moe_ext` follows upstream's
-   BF16 kernel, `sm100_nvfp4_mega_moe` its FP8 kernel's protocol, and `DecodeShapedMegaMoEScheduler`
+   BF16 kernel, `sm100_fp8_fp4_mega_moe_ext` follows upstream's FP8/FP4 kernel,
+   `sm100_nvfp4_mega_moe` follows its protocol, and `DecodeShapedMegaMoEScheduler`
    re-implements upstream's `get_next_task()` and `mainloop()`.
 3. Keep the SM90 files byte-identical.
 4. Run `tests/test_mega_moe_inference.py`, `tests/test_mega_moe_ext.py`, `tests/test_nvfp4_mega_moe.py`, and the
