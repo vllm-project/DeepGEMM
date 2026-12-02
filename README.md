@@ -152,6 +152,8 @@ SwiGLU.
 
 On SM100, the legacy `fp8_fp4_mega_moe` API selects the fork extension when the
 buffer is allocated with `activation='relu2'` or `with_post_expert_norm=True`.
+`FP8_FP4_MEGA_MOE_ACTIVATIONS` lists supported activations for this SM100 API.
+An extension buffer continues to select the extension on launches that omit the norm scales.
 For ReLU² the L1 weights have `intermediate_hidden` rows without gate/up
 interleaving. Both widths must be multiples of 256 and
 `intermediate_hidden <= 8192`. Use the same activation for the buffer, weight

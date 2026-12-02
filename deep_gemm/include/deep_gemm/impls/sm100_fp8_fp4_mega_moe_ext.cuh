@@ -14,8 +14,8 @@
 #include <deep_gemm/layout/sym_buffer.cuh>
 #include <deep_gemm/layout/mega_moe_ext.cuh>
 #include <deep_gemm/mma/sm100.cuh>
-#include <deep_gemm/scheduler/mega_moe/fp8_fp4_ext.cuh>
 #include <deep_gemm/epilogue/post_expert_norm.cuh>
+#include <deep_gemm/scheduler/mega_moe/inference.cuh>
 #include <deep_gemm/ptx/tcgen05.cuh>
 #include <deep_gemm/ptx/tma.cuh>
 #include <deep_gemm/ptx/math.cuh>
@@ -190,13 +190,17 @@ sm100_fp8_fp4_mega_moe_ext_impl(
         kNumMaxTokensPerRank, kNumTopk,
         kNumRingTokens, kNumSFRingTokens,
         /*with_sf=*/ true,
-        kNumSharedExperts, kWithPostExpertNorm, kSharedBF16
+        kNumSharedExperts, kWithPostExpertNorm, kSharedBF16, kHasShared
     );
     const auto workspace = buffer.workspace;
 
     // L1 output features per N block: gated activations halve the interleaved gate/up rows, ReLU^2 keeps them
     constexpr uint32_t L1_OUT_BLOCK_N = kGatedActivation ? BLOCK_N / 2 : BLOCK_N;
-    using L2KBlockDependency = mega_moe::inference::fp8_fp4_ext::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, L1_OUT_BLOCK_N>;
+    // The upstream dependency halves BLOCK_N. Scale both N dimensions to keep the block count
+    // and give it the actual output width per block after the activation.
+    constexpr uint32_t kDependencyNScale = kGatedActivation ? 1 : 2;
+    using L2KBlockDependency = mega_moe::inference::L2KBlockDependency<
+        L1_SHAPE_N * kDependencyNScale, BLOCK_N * kDependencyNScale, BLOCK_K>;
 
     // SF and its buffer configs
     constexpr uint32_t kGranK = 32;

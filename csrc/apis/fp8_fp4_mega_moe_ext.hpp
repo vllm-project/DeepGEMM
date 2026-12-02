@@ -1,5 +1,7 @@
 #pragma once
 
+#include <format>
+
 #include "mega_moe_inference.hpp"
 #include <deep_gemm/layout/mega_moe_ext.cuh>
 #include "../jit_kernels/impls/sm100_fp8_fp4_mega_moe_ext.hpp"
@@ -55,7 +57,8 @@ static SymmBufferLayoutInfo build_fp8_fp4_ext_layout(
 
     const auto buffer = layout::inference::ext::MegaMoEExtBuffer(
         nullptr, hidden, intermediate_hidden, num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-        num_ring_tokens, num_sf_ring_tokens, true, num_shared_experts, with_post_expert_norm, shared_bf16);
+        num_ring_tokens, num_sf_ring_tokens, true, num_shared_experts, with_post_expert_norm, shared_bf16,
+        num_shared_experts > 0);
     SymmBufferLayoutInfo info;
     info.num_bytes = buffer.get_num_bytes();
     info.input_token_base = reinterpret_cast<int64_t>(buffer.input_token_buffer.base);
@@ -243,7 +246,14 @@ static void fp8_fp4_mega_moe_ext(
         weight_dtype == torch::headeronly::ScalarType::Float8_e4m3fn ? "fp8xfp8" : "fp8xfp4",
         activation, num_shared_experts, shared_bf16, post_expert_norm_scales_opt.has_value()
     );
-    DG_HOST_ASSERT(torch_compat::nbytes(sym_buffer) >= static_cast<size_t>(layout_info.num_bytes));
+    const auto buffer_bytes = torch_compat::nbytes(sym_buffer);
+    if (buffer_bytes < static_cast<size_t>(layout_info.num_bytes)) {
+        DG_HOST_UNREACHABLE(std::format(
+            "FP8/FP4 Mega MoE buffer has {} bytes, but launch requires {} "
+            "(activation={}, with_post_expert_norm={}, shared_dtype={})",
+            buffer_bytes, layout_info.num_bytes, activation, post_expert_norm_scales_opt.has_value(),
+            num_shared_experts == 0 ? "none" : shared_bf16 ? "bf16" : "fp8"));
+    }
     DG_HOST_ASSERT(num_experts == num_experts_);
 
     // Per-expert post-expert RMSNorm: `rms_norm(y) * scales[local_expert]` per routed slot before the weighted top-k sum,

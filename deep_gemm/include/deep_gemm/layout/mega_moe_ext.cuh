@@ -25,7 +25,8 @@ struct MegaMoEExtBuffer: MegaMoEBuffer {
                      const bool& with_sf,
                      const uint32_t& num_shared_experts = 0,
                      const bool& with_post_expert_norm = true,
-                     const bool& shared_bf16 = false):
+                     const bool& shared_bf16 = false,
+                     const bool& has_shared_norm_slot = false):
         MegaMoEBuffer(base, hidden, intermediate_hidden, num_ranks, num_experts, num_max_tokens_per_rank,
                       num_topk, num_ring_tokens, num_sf_ring_tokens, with_sf, num_shared_experts) {
         if (shared_bf16 and num_shared_experts > 0) {
@@ -41,8 +42,7 @@ struct MegaMoEExtBuffer: MegaMoEBuffer {
             l2_sf_buffer.base = l2_token_buffer.get_end_ptr();
             combine_token_buffer.base = l2_sf_buffer.get_end_ptr();
         }
-        const auto norm_slots = with_post_expert_norm ?
-            num_topk + (with_sf and num_shared_experts > 0 ? 1u : 0u) : 0u;
+        const auto norm_slots = with_post_expert_norm ? num_topk + has_shared_norm_slot : 0u;
         combine_norm_buffer = Buffer(
             Data(get_num_norm_partial_bytes(hidden), false), norm_slots, num_max_tokens_per_rank,
             combine_token_buffer.get_end_ptr());

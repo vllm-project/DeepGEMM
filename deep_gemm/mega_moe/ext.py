@@ -21,6 +21,7 @@ from .. import _C
 from ..utils.math import align
 from .inference import (
     MegaMoEInferenceSymmetricBuffer,
+    _SUPPORTED_ACTIVATIONS,
     _interleave_weights,
     _validate_activation,
     fp8_fp4_mega_moe_inference,
@@ -40,9 +41,12 @@ from .trtllm import validate_weight_layout
 from .utils import _transpose_sf_for_utccp
 
 __all__ = [
+    'FP8_FP4_MEGA_MOE_ACTIVATIONS',
     'SymmBuffer', 'get_symm_buffer_for_mega_moe', 'get_block_m_for_mega_moe', 'transform_weights_for_mega_moe',
     'fp8_fp4_mega_moe', 'bf16_mega_moe', 'fp4_fp4_mega_moe',
 ]
+
+FP8_FP4_MEGA_MOE_ACTIVATIONS = (*_SUPPORTED_ACTIVATIONS, 'relu2')
 
 
 def _is_sm90(device: Optional[torch.device] = None) -> bool:
@@ -87,7 +91,10 @@ class SymmBuffer(MegaMoEInferenceSymmetricBuffer):
         num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe())
 
         # Init
-        if activation != 'relu2':
+        if mma_type in ('fp8xfp4', 'fp8xfp8'):
+            assert activation in FP8_FP4_MEGA_MOE_ACTIVATIONS, \
+                f'Activation must be one of {FP8_FP4_MEGA_MOE_ACTIVATIONS}, got `{activation}`'
+        else:
             _validate_activation(activation)
         if shared_dtype is not None:
             assert mma_type in ('fp8xfp4', 'fp8xfp8')
@@ -232,10 +239,13 @@ def fp8_fp4_mega_moe(
         assert num_tokens_for_block_m is None, '`num_tokens_for_block_m` is SM90-only'
         assert post_expert_norm_scales is None or sym_buffer.with_post_expert_norm, \
             'Allocate the buffer with `with_post_expert_norm=True`'
-        assert (shared_l1_weights is None) == (shared_l2_weights is None) == (sym_buffer.num_shared_experts == 0)
+        assert (shared_l1_weights is None) == (shared_l2_weights is None) == (sym_buffer.num_shared_experts == 0), \
+            'Pass both shared weights when the buffer has shared experts'
         bf16 = isinstance(shared_l1_weights, torch.Tensor)
-        assert bf16 == isinstance(shared_l2_weights, torch.Tensor) == (x_bf16 is not None)
-        assert shared_l1_weights is None or bf16 == (sym_buffer.shared_dtype == torch.bfloat16)
+        assert bf16 == isinstance(shared_l2_weights, torch.Tensor) == (x_bf16 is not None), \
+            'Pass x_bf16 with BF16 shared weights'
+        assert shared_l1_weights is None or bf16 == (sym_buffer.shared_dtype == torch.bfloat16), \
+            f'Shared weights must match the buffer dtype {sym_buffer.shared_dtype}'
         return _C.fp8_fp4_mega_moe_ext(
             y, l1_weights, l2_weights, shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats,
             sym_buffer.buffer, sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(), sym_buffer.num_max_tokens_per_rank,
