@@ -6,6 +6,7 @@
 
 #include <deep_gemm/layout/mega_moe.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
+#include <deep_jit/utils/env.hpp>
 
 #include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
@@ -43,6 +44,9 @@ static void sm90_fp8_fp4_mega_moe(
     const auto num_ring_tokens = static_cast<int>(l1_acts.size(0));
     const auto num_sf_ring_tokens = static_cast<int>(l1_acts_sf.size(0));
     const auto shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
+
+    // Compile-time switch for the pull-dedup path (env-selected; default off is bit-identical)
+    const bool enable_pull_dedup = deep_jit::get_env<int>("DG_MEGA_MOE_PULL_DEDUP", 0) != 0;
 
     // Heuristics
     const auto config = get_mega_moe_config(
@@ -148,6 +152,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
+        {},
         {}
     >);
 }};
@@ -170,7 +175,8 @@ static void __instantiate_kernel() {{
         to_string(activation_beta),
         fast_math ? "true" : "false",
         config.pingpong ? "true" : "false",
-        routed_fp8 ? "true" : "false"));
+        routed_fp8 ? "true" : "false",
+        enable_pull_dedup ? "true" : "false"));
 
     // Launch
     jit->launch(
