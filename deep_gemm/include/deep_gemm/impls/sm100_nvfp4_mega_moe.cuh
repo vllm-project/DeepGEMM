@@ -13,7 +13,9 @@
 #include <deep_gemm/layout/mega_moe_inference.cuh>
 #include <deep_gemm/layout/nvfp4_mega_moe.cuh>
 #include <deep_gemm/mma/sm100.cuh>
-#include <deep_gemm/scheduler/mega_moe/inference.cuh>
+#include <deep_gemm/scheduler/mega_moe/decode_shaped.cuh>
+#include <deep_gemm/layout/trtllm_weights.cuh>
+#include <deep_gemm/epilogue/post_expert_norm.cuh>
 #include <deep_gemm/ptx/math.cuh>
 #include <deep_gemm/ptx/nvfp4.cuh>
 #include <deep_gemm/ptx/tma.cuh>
@@ -48,6 +50,11 @@ template <
     bool kCompactDispatch,
     bool kBatchedSFPulls,
     bool kDecodeShaped,
+    // Normalize every routed expert's output before the top-k weighted reduction (`epilogue/post_expert_norm.cuh`)
+    bool kWithPostExpertNorm,
+    // TRT-LLM weights (`layout/trtllm_weights.cuh`)
+    bool kUseTrtllmWeights,
+    bool kExternalSharedInput,
     bool kSharedBF16 = cute::is_same_v<shared_dtype_t, cutlass::bfloat16_t>,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
@@ -70,9 +77,17 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void
 sm100_nvfp4_mega_moe_impl(
     void* y,
     int* cumulative_local_expert_recv_stats,
+    // Optional per-local-expert L1 scales, `l1_alpha_stride` floats per expert: the gate's first, the up's last
     const float* l1_alpha,
+    const uint32_t l1_alpha_stride,
     const float* l2_alpha,
+    // The routed L2 input's global dequantization scale: either one value, already folded into `l2_alpha` by the
+    // caller, or (if non-null) one per local expert, which the kernel folds into the L2 alpha
     const float l2_activation_scale,
+    const float* l2_activation_scales,
+    // Post-expert norm gain (`kHidden` values, applied before the RMS) and epsilon
+    const float* post_expert_norm_gamma,
+    const float post_expert_norm_eps,
     const uint32_t num_tokens,
     const __grid_constant__ layout::SymBuffer<kNumRanks> sym_buffer,
     const __grid_constant__ cute::TmaDescriptor tensor_map_l1_acts,
@@ -104,6 +119,10 @@ sm100_nvfp4_mega_moe_impl(
     DG_STATIC_ASSERT(kNumNonEpilogueThreads == 128, "Invalid number of MMA non-epilogue threads");
     DG_STATIC_ASSERT(kNumEpilogueThreads % 128 == 0, "Invalid number of MMA epilogue and combine threads");
     DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
+    DG_STATIC_ASSERT(not kWithPostExpertNorm or not kHasShared,
+                     "Post-expert norm cannot be combined with shared experts: the shared contribution would bypass the norm");
+    DG_STATIC_ASSERT(not kUseTrtllmWeights or (not kHasShared and BLOCK_N == 128 and SF_BLOCK_N == 128),
+                     "TRT-LLM NVFP4 weights require no shared experts and 128-row tiles");
 
     // Launch variants chosen by the host heuristics, each leaving the output bitwise identical:
     //   - `kCompactDispatch`: only the SMs that own input tokens take part in the dispatch count exchange, so a small
@@ -148,7 +167,7 @@ sm100_nvfp4_mega_moe_impl(
         kNumRanks, kNumExperts,
         kNumMaxTokensPerRank, kNumTopk,
         kNumRingTokens, kNumSFRingTokens,
-        kNumSharedExperts, kSharedBF16
+        kNumSharedExperts, kSharedBF16, kWithPostExpertNorm, kExternalSharedInput
     );
     const auto workspace = buffer.workspace;
 
@@ -351,7 +370,7 @@ sm100_nvfp4_mega_moe_impl(
     cudaGridDependencySynchronize();
 
     // Task scheduler
-    auto scheduler = mega_moe::inference::MegaMoEScheduler<
+    auto scheduler = mega_moe::inference::DecodeShapedMegaMoEScheduler<
         BLOCK_M, BLOCK_N, BLOCK_K,
         L1_SHAPE_N, L1_SHAPE_K,
         L2_SHAPE_N, L2_SHAPE_K,
@@ -923,14 +942,21 @@ sm100_nvfp4_mega_moe_impl(
                     } else {
                         #pragma unroll
                         for (uint32_t r = 0; r < kNumRoutedTilesPerStage; ++ r) {
-                            tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, weight_dtype_t, false, kWeightCacheHint>(
-                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx],
-                                reinterpret_cast<weight_dtype_t*>(reinterpret_cast<uint8_t*>(shared_storage.smem_b[stage_idx]) + r * kRoutedBBytes),
-                                k_idx + r * BLOCK_K, n_idx, 2);
-                            tma::copy<BLOCK_N, BLOCK_K / 64, 0, uint32_t, false, kWeightCacheHint>(
-                                tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx],
-                                shared_storage.smem_sfb[stage_idx] + r * SF_BLOCK_N * (BLOCK_K / 64),
-                                sfb_n_idx, sfb_k_idx + r * (BLOCK_K / 64), 2);
+                            const auto smem_b = reinterpret_cast<weight_dtype_t*>(
+                                reinterpret_cast<uint8_t*>(shared_storage.smem_b[stage_idx]) + r * kRoutedBBytes);
+                            const auto smem_sfb = shared_storage.smem_sfb[stage_idx] + r * SF_BLOCK_N * (BLOCK_K / 64);
+                            if constexpr (kUseTrtllmWeights) {
+                                layout::trtllm::load_nvfp4_weight_tile<BLOCK_K, LOAD_BLOCK_N, kWeightCacheHint>(
+                                    tensor_map_b_ptr, tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], smem_b, smem_sfb,
+                                    task_info.block_phase == mega_moe::inference::BlockPhase::Linear1,
+                                    k_idx + r * BLOCK_K, n_idx);
+                            } else {
+                                tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, weight_dtype_t, false, kWeightCacheHint>(
+                                    tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], smem_b, k_idx + r * BLOCK_K, n_idx, 2);
+                                tma::copy<BLOCK_N, BLOCK_K / 64, 0, uint32_t, false, kWeightCacheHint>(
+                                    tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], smem_sfb,
+                                    sfb_n_idx, sfb_k_idx + r * (BLOCK_K / 64), 2);
+                            }
                         }
                         if (is_leader_cta) {
                             shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(
@@ -1194,10 +1220,25 @@ sm100_nvfp4_mega_moe_impl(
             const uint32_t pool_m_idx = pool_block_idx * BLOCK_M;  // Full-pool offset for non-ring metadata
             const uint32_t n_block_idx = task_info.n_cluster_idx * 2 + (is_leader_cta ? 0u : 1u);
             uint32_t n_idx = n_block_idx * BLOCK_N;
-            const float gemm_alpha = task_info.is_shared() ? 1.0f :
-                task_info.block_phase == mega_moe::inference::BlockPhase::Linear1 ?
-                    (l1_alpha == nullptr ? 1.0f : l1_alpha[task_info.local_expert_idx]) :
-                    (l2_alpha == nullptr ? 1.0f : l2_alpha[task_info.local_expert_idx]);
+            // Per-expert routed scales: L1 gate and up alphas, the L2 input's global scale, and the L2 alpha (with a
+            // per-expert L2 input scale folded in); shared experts carry none
+            float2 l1_gate_up_alpha = {1.0f, 1.0f};
+            float l2_input_scale = l2_activation_scale;
+            float gemm_alpha = 1.0f;
+            if (not task_info.is_shared()) {
+                const uint32_t expert_idx = task_info.local_expert_idx;
+                if (task_info.block_phase == mega_moe::inference::BlockPhase::Linear1) {
+                    if (l1_alpha != nullptr)
+                        l1_gate_up_alpha = {l1_alpha[expert_idx * l1_alpha_stride],
+                                            l1_alpha[expert_idx * l1_alpha_stride + l1_alpha_stride - 1]};
+                    if (l2_activation_scales != nullptr)
+                        l2_input_scale = l2_activation_scales[expert_idx];
+                } else {
+                    gemm_alpha = l2_alpha == nullptr ? 1.0f : l2_alpha[expert_idx];
+                    if (l2_activation_scales != nullptr)
+                        gemm_alpha *= l2_activation_scales[expert_idx];
+                }
+            }
 
             if (task_info.block_phase == mega_moe::inference::BlockPhase::Linear1 or task_info.block_phase == mega_moe::inference::BlockPhase::SharedLinear1) {
                 // Drain this warpgroup's accumulator slice from TMEM first, then release the TMEM stage, so the next
@@ -1245,20 +1286,25 @@ sm100_nvfp4_mega_moe_impl(
                         for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
                             const uint32_t j = s * kNumAtomsPerStore + i;
 
-                            // Per-token input scales join the per-expert alpha before BF16 rounding
-                            float2 l1_scales = {gemm_alpha, gemm_alpha};
+                            // Per-token input scales join the per-expert alphas before BF16 rounding
+                            float2 l1_gate_scales = {l1_gate_up_alpha.x, l1_gate_up_alpha.x};
+                            float2 l1_up_scales = {l1_gate_up_alpha.y, l1_gate_up_alpha.y};
                             if constexpr (kUseXScales) {
                                 const float2 x_scales = {
                                     ptx::exchange(cached_x_scales[(j * ATOM_M) / 32], (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 0),
                                     ptx::exchange(cached_x_scales[(j * ATOM_M) / 32], (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 1)
                                 };
-                                l1_scales = __fmul2_rn(x_scales, l1_scales);
+                                l1_gate_scales = __fmul2_rn(x_scales, l1_gate_scales);
+                                l1_up_scales = __fmul2_rn(x_scales, l1_up_scales);
                             }
                             const auto fp32_values = reinterpret_cast<const float2*>(raw_values[i]);
                             #pragma unroll
                             for (uint32_t k = 0; k < 2; ++ k) {
-                                auto bf16_gate = __float22bfloat162_rn(__fmul2_rn(fp32_values[k * 2 + 0], l1_scales));
-                                auto bf16_up =   __float22bfloat162_rn(__fmul2_rn(fp32_values[k * 2 + 1], l1_scales));
+                                // TRT's row shuffle puts up before gate
+                                constexpr uint32_t kGateIdx = layout::trtllm::kL1GateIdx<kUseTrtllmWeights>;
+                                constexpr uint32_t kUpIdx = layout::trtllm::kL1UpIdx<kUseTrtllmWeights>;
+                                auto bf16_gate = __float22bfloat162_rn(__fmul2_rn(fp32_values[k * 2 + kGateIdx], l1_gate_scales));
+                                auto bf16_up =   __float22bfloat162_rn(__fmul2_rn(fp32_values[k * 2 + kUpIdx], l1_up_scales));
 
                                 // Clamp
                                 if constexpr (kActivationClamp != cute::numeric_limits<float>::infinity()) {
@@ -1361,7 +1407,7 @@ sm100_nvfp4_mega_moe_impl(
                             // `amax / (6 * l2_activation_scale)`: the division's FMA-corrected fast path with the
                             // divisor's refined reciprocal hoisted; this matches IEEE division for every quotient in
                             // the [2^-9, 448] clamp range, and larger inputs are capped so `amax * r1` stays finite
-                            const float quant_d = 6.0f * l2_activation_scale;
+                            const float quant_d = 6.0f * l2_input_scale;
                             const float quant_r = math::fast_rcp(quant_d);
                             const float quant_r1 = __fmaf_rn(quant_r, __fmaf_rn(-quant_d, quant_r, 1.0f), quant_r);
                             const float quant_cap = 448.0f * quant_d;
@@ -1372,8 +1418,8 @@ sm100_nvfp4_mega_moe_impl(
                             };
                             const __nv_fp8_e4m3 sf_x(fminf(448.0f, fmaxf(0x1p-9f, div_d(amax_values[i].x))));
                             const __nv_fp8_e4m3 sf_y(fminf(448.0f, fmaxf(0x1p-9f, div_d(amax_values[i].y))));
-                            const float2 inv = {1.0f / (static_cast<float>(sf_x) * l2_activation_scale),
-                                                1.0f / (static_cast<float>(sf_y) * l2_activation_scale)};
+                            const float2 inv = {1.0f / (static_cast<float>(sf_x) * l2_input_scale),
+                                                1.0f / (static_cast<float>(sf_y) * l2_input_scale)};
                             const uint32_t token_base = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + i * ATOM_M;
                             const uint32_t row = token_base + (lane_idx % 4) * 2;
 
@@ -1381,17 +1427,24 @@ sm100_nvfp4_mega_moe_impl(
                             // the routed activation ring. Lanes `l` and `l ^ 4` hold adjacent channels of the same two
                             // tokens: each sends one value to its partner, then the even-channel lane writes the byte
                             // of the first token and the odd-channel lane the byte of the second token.
-                            const bool is_odd_channel = (lane_idx & 4) != 0;
-                            const uint32_t smem_row = i * ATOM_M + (lane_idx % 4) * 2;
-                            #pragma unroll
-                            for (uint32_t k = 0; k < 2; ++ k) {
-                                const auto v = __fmul2_rn(activation_values[i][k], inv);
-                                const float recv = __shfl_xor_sync(0xffffffff, is_odd_channel ? v.x : v.y, 4);
-                                const uint32_t col = warp_idx_in_wg * 8 + k * 4 + lane_idx / 8;
-                                auto dst = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx]) +
-                                    (smem_row + (is_odd_channel ? 1 : 0)) * (L1_OUT_BLOCK_N / 2) + (col ^ ((smem_row & 4) << 2));
-                                *dst = __nv_cvt_float2_to_fp4x2(is_odd_channel ? float2{recv, v.y} : float2{v.x, recv},
-                                                                __NV_E2M1, cudaRoundNearest);
+                            if constexpr (kUseTrtllmWeights) {
+                                layout::trtllm::store_nvfp4_l1_output_atom<ATOM_M, L1_OUT_BLOCK_N / 2>(
+                                    reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx]),
+                                    i, warp_idx_in_wg, lane_idx,
+                                    __fmul2_rn(activation_values[i][0], inv), __fmul2_rn(activation_values[i][1], inv));
+                            } else {
+                                const bool is_odd_channel = (lane_idx & 4) != 0;
+                                const uint32_t smem_row = i * ATOM_M + (lane_idx % 4) * 2;
+                                #pragma unroll
+                                for (uint32_t k = 0; k < 2; ++ k) {
+                                    const auto v = __fmul2_rn(activation_values[i][k], inv);
+                                    const float recv = __shfl_xor_sync(0xffffffff, is_odd_channel ? v.x : v.y, 4);
+                                    const uint32_t col = warp_idx_in_wg * 8 + k * 4 + lane_idx / 8;
+                                    auto dst = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx]) +
+                                        (smem_row + (is_odd_channel ? 1 : 0)) * (L1_OUT_BLOCK_N / 2) + (col ^ ((smem_row & 4) << 2));
+                                    *dst = __nv_cvt_float2_to_fp4x2(is_odd_channel ? float2{recv, v.y} : float2{v.x, recv},
+                                                                    __NV_E2M1, cudaRoundNearest);
+                                }
                             }
 
                             // Scale bytes of the two tokens: lanes 0-3 and 4-7 (the amax is identical across lanes
@@ -1617,6 +1670,15 @@ sm100_nvfp4_mega_moe_impl(
                             dst_token.get_base_ptr(),
                             n_idx * static_cast<uint32_t>(sizeof(nv_bfloat16)) + (lane_idx % 16) * static_cast<uint32_t>(sizeof(float4)));
                         *sym_buffer.map(dst_ptr, dst_rank_idx) = packed;
+
+                        // Post-expert norm: the row's squared-norm partial of these 128 columns, published with the rows
+                        // by the epilogue grid sync and the `combine_ready_count` release below
+                        if constexpr (kWithPostExpertNorm) {
+                            epilogue::post_expert_norm::store_partial(
+                                packed, post_expert_norm_gamma + n_idx + (lane_idx % 16) * 8,
+                                buffer.combine_norm_buffer, dst_topk_idx, dst_token_idx, n_idx,
+                                sym_buffer, dst_rank_idx, lane_idx);
+                        }
                     }
                 }
 
@@ -1707,6 +1769,15 @@ sm100_nvfp4_mega_moe_impl(
                              [&]() { printf("DeepGEMM combine peers timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token_idx); });
             ptx::fence_async_global();
 
+            // Post-expert norm: lane `i` scales slot `i` by `rsqrt(mean((x * gamma) ^ 2) + eps) * topk_weight`
+            float stored_slot_scale = stored_topk_weight;
+            if constexpr (kWithPostExpertNorm) {
+                // Order every lane's partial loads after the readiness acquires
+                __syncwarp();
+                stored_slot_scale = epilogue::post_expert_norm::get_slot_scales<kHidden, kNumTopk>(
+                    buffer.combine_norm_buffer, token_idx, total_mask, stored_topk_weight, post_expert_norm_eps, lane_idx);
+            }
+
             // Move mask and load
             uint32_t mask = total_mask;
             const auto move_mask_and_load = [&](const uint32_t& i, float& weight) {
@@ -1714,7 +1785,7 @@ sm100_nvfp4_mega_moe_impl(
                     // Move
                     const uint32_t slot_idx = __ffs(mask) - 1;
                     mask ^= 1 << slot_idx;
-                    weight = ptx::exchange(stored_topk_weight, slot_idx);
+                    weight = ptx::exchange(stored_slot_scale, slot_idx);
 
                     // Load
                     if (cute::elect_one_sync()) {
@@ -1758,14 +1829,19 @@ sm100_nvfp4_mega_moe_impl(
                 weight = next_weight;
             }
 
-            // Cast and write directly via coalesced global stores
+            // Apply the optional post-expert norm's gain, cast and write directly via coalesced global stores
             #pragma unroll
             for (uint32_t j = 0; j < kNumUint4PerLane; ++ j) {
                 uint4 casted;
                 auto casted_bf16 = reinterpret_cast<nv_bfloat162*>(&casted);
+                const uint32_t hidden_idx = chunk_idx * (kHidden / kNumChunks) + (j * 32 + lane_idx) * (kNumElemsPerUint4 * 2);
                 #pragma unroll
-                for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
-                    casted_bf16[l] = __float22bfloat162_rn(reduced[j * kNumElemsPerUint4 + l]);
+                for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l) {
+                    auto value = reduced[j * kNumElemsPerUint4 + l];
+                    if constexpr (kWithPostExpertNorm)
+                        value = epilogue::post_expert_norm::apply_gamma(value, post_expert_norm_gamma + hidden_idx + l * 2);
+                    casted_bf16[l] = __float22bfloat162_rn(value);
+                }
                 const auto dst = math::advance_ptr<uint4>(
                     y, static_cast<uint64_t>(token_idx) * kNumHiddenBytes + chunk_byte_offset) + j * 32 + lane_idx;
                 ptx::st_evict_first(dst, casted);

@@ -18,6 +18,8 @@
 #include "apis/layout.hpp"
 #include "apis/locality_domain.hpp"
 #include "apis/mega_moe_inference.hpp"
+#include "apis/bf16_mega_moe_ext.hpp"
+#include "apis/sm90_mega_moe.hpp"
 #include "apis/nvfp4_mega_moe.hpp"
 #include "apis/mega_mhc_inference.hpp"
 #include "apis/mega_gate.hpp"

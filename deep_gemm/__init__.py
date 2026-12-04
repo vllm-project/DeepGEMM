@@ -93,17 +93,18 @@ from .mega_moe import (
     transform_weights_for_mega_moe_inference,
     fp8_fp4_mega_moe_inference,
     bf16_mega_moe_inference,
-    # Fork additions
-    fp4_fp4_mega_moe,
+)
+from .mega_moe.compat import *
+# Fork: the legacy names pick a kernel per call, see `AI/mega-moe-fork.md`
+from .mega_moe.ext import *
+from .mega_moe.nvfp4 import NVFP4SymmBuffer, nvfp4_mega_moe, FP4SymmBuffer
+from .mega_moe.sm90 import (
     requantize_fp8_weights_for_sm90_mega_moe,
     transform_fp8_block_sf_for_sm90_mega_moe,
     relayout_fp4_weights_for_sm90_mega_moe,
     clamp_fp4_exponent_span_for_sm90_mega_moe,
     transform_fp4_sf_for_sm90_mega_moe,
-    NVFP4SymmBuffer,
-    nvfp4_mega_moe,
 )
-from .mega_moe.compat import *
 from ._C import get_block_m_for_nvfp4_mega_moe
 
 # Epilogue classes

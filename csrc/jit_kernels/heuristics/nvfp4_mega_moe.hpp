@@ -72,7 +72,7 @@ struct NVFP4MegaMoEConfig {
 static std::tuple<int, int, int, int, int> get_block_config_for_nvfp4_mega_moe(
     const int& num_ranks, const int& num_experts,
     const int& num_max_tokens_per_rank, const int& num_topk,
-    const int& num_tokens) {
+    const int& num_tokens, const bool& is_fp4_fp4_api = false) {
     // Expected tokens per expert, plus a one-sigma routing margin for the tile choice
     const float num_expected_tokens = static_cast<float>(num_tokens) * num_ranks * num_topk / num_experts;
     const float num_covered_tokens = num_expected_tokens + std::sqrt(num_expected_tokens);
@@ -96,6 +96,13 @@ static std::tuple<int, int, int, int, int> get_block_config_for_nvfp4_mega_moe(
             block_m = num_blocks * 128 >= num_covered_tokens ? 128 : 192;
         }
     }
+    // `fp4_fp4_mega_moe` on B300, EP4 decode: a wider tile tolerates skewed routing without splitting a hot expert into
+    // additional weight-loading tasks (tuned for its kernel before the merge into this one)
+    if (is_fp4_fp4_api and num_ranks == 4 and num_experts == 256 and num_topk == 8 and
+        num_tokens >= 32 and num_tokens <= 64 and
+        jit->device.get_arch_major() == 10 and jit->device.get_arch_minor() == 3 and
+        runtime->get_num_sms() == 148)
+        block_m = 64;
     {
         const auto override_m = deep_jit::get_env<int>("DG_NVFP4_MOE_BLOCK_M");
         if (override_m > 0) {
@@ -231,11 +238,13 @@ static NVFP4MegaMoEConfig get_nvfp4_mega_moe_config(
     const int& hidden, const int& intermediate_hidden,
     const int& num_ring_tokens,
     const int& num_sf_ring_tokens,
-    const bool shared_bf16 = false) {
+    const bool shared_bf16 = false,
+    const bool is_fp4_fp4_api = false) {
 
     // Block config
     const auto [cluster_size, block_m, store_block_m, block_k, num_epilogue_threads] =
-        get_block_config_for_nvfp4_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens);
+        get_block_config_for_nvfp4_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens,
+                                            is_fp4_fp4_api);
     DG_HOST_ASSERT(num_ring_tokens % block_m == 0);
     const int block_n = 128;
     const int load_block_m = block_m / 2;

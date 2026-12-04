@@ -422,14 +422,159 @@ def mega_mhc(
     )
 
 
+def _is_sm90():
+    return torch.cuda.get_device_capability()[0] == 9
+
+
+def _make_slicer(slice_op, layout_info):
+    def slice_input_buffers(buffer):
+        return slice_op(buffer, layout_info)
+    return slice_input_buffers
+
+
+# Upstream's Mega MoE names (SM100); the stable ABI returns layout lists instead of slicers
+get_token_alignment_for_mega_moe_inference = _torch_ops.get_token_alignment_for_mega_moe_inference
+get_block_m_for_mega_moe_inference = _torch_ops.get_block_m_for_mega_moe_inference
+bf16_mega_moe_inference = _torch_ops.bf16_mega_moe_inference
+
+
+def get_symm_buffer_size_for_mega_moe_inference(
+    num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+    mma_type, activation, num_shared_experts=0,
+):
+    num_bytes, layout_info = _torch_ops.get_symm_buffer_size_for_mega_moe_inference(
+        num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+        mma_type, activation, num_shared_experts,
+    )
+    return num_bytes, _make_slicer(_torch_ops._slice_symm_buffer_for_mega_moe_inference, layout_info)
+
+
+def fp8_fp4_mega_moe_inference(
+    y,
+    l1_weights_tuple,
+    l2_weights_tuple,
+    shared_l1_weights_tuple_opt,
+    shared_l2_weights_tuple_opt,
+    cumulative_local_expert_recv_stats,
+    sym_buffer,
+    sym_buffer_ptrs,
+    rank_idx,
+    num_max_tokens_per_rank,
+    num_experts,
+    num_topk,
+    recipe,
+    activation,
+    activation_clamp_opt,
+    fast_math,
+    rms_weights=None,
+    rms_eps=None,
+    activation_alpha=1.0,
+    activation_beta=0.0,
+):
+    return _torch_ops.fp8_fp4_mega_moe_inference(
+        y,
+        l1_weights_tuple[0],
+        l1_weights_tuple[1],
+        l2_weights_tuple[0],
+        l2_weights_tuple[1],
+        shared_l1_weights_tuple_opt[0] if shared_l1_weights_tuple_opt is not None else None,
+        shared_l1_weights_tuple_opt[1] if shared_l1_weights_tuple_opt is not None else None,
+        shared_l2_weights_tuple_opt[0] if shared_l2_weights_tuple_opt is not None else None,
+        shared_l2_weights_tuple_opt[1] if shared_l2_weights_tuple_opt is not None else None,
+        cumulative_local_expert_recv_stats,
+        sym_buffer,
+        sym_buffer_ptrs,
+        rank_idx,
+        num_max_tokens_per_rank,
+        num_experts,
+        num_topk,
+        list(recipe),
+        activation,
+        activation_clamp_opt,
+        fast_math,
+        rms_weights,
+        rms_eps,
+        activation_alpha,
+        activation_beta,
+    )
+
+
+# Fork: the SM90 kernel on its frozen layout (see `AI/mega-moe-fork.md`)
+def get_symm_buffer_size_for_sm90_mega_moe(
+    num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+    mma_type, activation, num_shared_experts=0,
+):
+    num_bytes, layout_info = _torch_ops.get_symm_buffer_size_for_sm90_mega_moe(
+        num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+        mma_type, activation, num_shared_experts,
+    )
+    return num_bytes, _make_slicer(_torch_ops._slice_symm_buffer_for_sm90_mega_moe, layout_info)
+
+
+def sm90_fp8_fp4_mega_moe(
+    y,
+    l1_weights_tuple,
+    l2_weights_tuple,
+    shared_l1_weights_tuple_opt,
+    shared_l2_weights_tuple_opt,
+    cumulative_local_expert_recv_stats,
+    sym_buffer,
+    sym_buffer_ptrs,
+    rank_idx,
+    num_max_tokens_per_rank,
+    num_experts,
+    num_topk,
+    recipe,
+    activation,
+    activation_clamp_opt,
+    fast_math,
+    activation_alpha=1.0,
+    activation_beta=0.0,
+    num_tokens_for_block_m=None,
+):
+    return _torch_ops.sm90_fp8_fp4_mega_moe(
+        y,
+        l1_weights_tuple[0],
+        l1_weights_tuple[1],
+        l2_weights_tuple[0],
+        l2_weights_tuple[1],
+        shared_l1_weights_tuple_opt[0] if shared_l1_weights_tuple_opt is not None else None,
+        shared_l1_weights_tuple_opt[1] if shared_l1_weights_tuple_opt is not None else None,
+        shared_l2_weights_tuple_opt[0] if shared_l2_weights_tuple_opt is not None else None,
+        shared_l2_weights_tuple_opt[1] if shared_l2_weights_tuple_opt is not None else None,
+        cumulative_local_expert_recv_stats,
+        sym_buffer,
+        sym_buffer_ptrs,
+        rank_idx,
+        num_max_tokens_per_rank,
+        num_experts,
+        num_topk,
+        list(recipe),
+        activation,
+        activation_clamp_opt,
+        fast_math,
+        activation_alpha,
+        activation_beta,
+        num_tokens_for_block_m,
+    )
+
+
+# Fork: the legacy names pick a kernel per call (SM90, the NVFP4 kernel for `fp4xfp4`, or upstream's)
 def get_token_alignment_for_mega_moe():
-    return _torch_ops.get_token_alignment_for_mega_moe()
+    if _is_sm90():
+        return _torch_ops.get_token_alignment_for_sm90_mega_moe()
+    return _torch_ops.get_token_alignment_for_mega_moe_inference()
 
 
 def get_block_m_for_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_tokens, num_topk, mma_type):
-    return _torch_ops.get_block_m_for_mega_moe(
-        num_ranks, num_experts, num_max_tokens_per_rank, num_tokens, num_topk, mma_type
-    )
+    if _is_sm90():
+        return _torch_ops.get_block_m_for_sm90_mega_moe(
+            num_ranks, num_experts, num_max_tokens_per_rank, num_tokens, num_topk, mma_type)
+    if mma_type == 'fp4xfp4':
+        return _torch_ops.get_block_m_for_fp4_fp4_mega_moe(
+            num_ranks, num_experts, num_max_tokens_per_rank, num_tokens, num_topk)
+    return _torch_ops.get_block_m_for_mega_moe_inference(
+        num_ranks, num_experts, num_max_tokens_per_rank, num_tokens, num_topk, mma_type)
 
 
 def get_token_alignment_for_nvfp4_mega_moe():
@@ -496,58 +641,6 @@ def nvfp4_mega_moe(
     )
 
 
-def fp8_fp4_mega_moe_inference(
-    y,
-    l1_weights_tuple,
-    l2_weights_tuple,
-    shared_l1_weights_tuple_opt,
-    shared_l2_weights_tuple_opt,
-    cumulative_local_expert_recv_stats,
-    sym_buffer,
-    sym_buffer_ptrs,
-    rank_idx,
-    num_max_tokens_per_rank,
-    num_experts,
-    num_topk,
-    recipe,
-    activation,
-    activation_clamp_opt,
-    fast_math,
-    rms_weights=None,
-    rms_eps=None,
-    activation_alpha=1.0,
-    activation_beta=0.0,
-    num_tokens_for_block_m=None,
-):
-    return _torch_ops.fp8_fp4_mega_moe(
-        y,
-        l1_weights_tuple[0],
-        l1_weights_tuple[1],
-        l2_weights_tuple[0],
-        l2_weights_tuple[1],
-        shared_l1_weights_tuple_opt[0] if shared_l1_weights_tuple_opt is not None else None,
-        shared_l1_weights_tuple_opt[1] if shared_l1_weights_tuple_opt is not None else None,
-        shared_l2_weights_tuple_opt[0] if shared_l2_weights_tuple_opt is not None else None,
-        shared_l2_weights_tuple_opt[1] if shared_l2_weights_tuple_opt is not None else None,
-        cumulative_local_expert_recv_stats,
-        sym_buffer,
-        sym_buffer_ptrs,
-        rank_idx,
-        num_max_tokens_per_rank,
-        num_experts,
-        num_topk,
-        list(recipe),
-        activation,
-        activation_clamp_opt,
-        fast_math,
-        activation_alpha,
-        activation_beta,
-        num_tokens_for_block_m,
-        rms_weights,
-        rms_eps,
-    )
-
-
 def fp8_fp4_mega_moe(
     y,
     l1_weights_tuple,
@@ -569,15 +662,14 @@ def fp8_fp4_mega_moe(
     activation_beta=0.0,
     num_tokens_for_block_m=None,
 ):
-    """The pre-``_inference`` argument order: SwiGLU alpha/beta follow ``fast_math``."""
-    return fp8_fp4_mega_moe_inference(
-        y, l1_weights_tuple, l2_weights_tuple,
-        shared_l1_weights_tuple_opt, shared_l2_weights_tuple_opt,
-        cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
-        num_max_tokens_per_rank, num_experts, num_topk, recipe, activation, activation_clamp_opt, fast_math,
-        activation_alpha=activation_alpha, activation_beta=activation_beta,
-        num_tokens_for_block_m=num_tokens_for_block_m,
-    )
+    """The pre-``_inference`` argument order: SwiGLU alpha/beta follow ``fast_math``; SM90 runs its own kernel."""
+    args = (y, l1_weights_tuple, l2_weights_tuple, shared_l1_weights_tuple_opt, shared_l2_weights_tuple_opt,
+            cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
+            num_max_tokens_per_rank, num_experts, num_topk, recipe, activation, activation_clamp_opt, fast_math)
+    if _is_sm90():
+        return sm90_fp8_fp4_mega_moe(*args, activation_alpha, activation_beta, num_tokens_for_block_m)
+    assert num_tokens_for_block_m is None, '`num_tokens_for_block_m` is SM90-only'
+    return fp8_fp4_mega_moe_inference(*args, activation_alpha=activation_alpha, activation_beta=activation_beta)
 
 
 def bf16_mega_moe(
@@ -601,7 +693,38 @@ def bf16_mega_moe(
     post_expert_norm_gamma_opt=None,
     post_expert_norm_eps=0.0,
 ):
-    return _torch_ops.bf16_mega_moe(
+    return bf16_mega_moe_ext(
+        y, l1_weights, l2_weights, shared_l1_weights_opt, shared_l2_weights_opt,
+        cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
+        num_max_tokens_per_rank, num_experts, num_topk, activation, activation_clamp_opt, fast_math,
+        activation_alpha, activation_beta, post_expert_norm_gamma_opt, post_expert_norm_eps, 'native',
+    )
+
+
+def bf16_mega_moe_ext(
+    y,
+    l1_weights,
+    l2_weights,
+    shared_l1_weights_opt,
+    shared_l2_weights_opt,
+    cumulative_local_expert_recv_stats,
+    sym_buffer,
+    sym_buffer_ptrs,
+    rank_idx,
+    num_max_tokens_per_rank,
+    num_experts,
+    num_topk,
+    activation,
+    activation_clamp_opt,
+    fast_math,
+    activation_alpha=1.0,
+    activation_beta=0.0,
+    post_expert_norm_gamma_opt=None,
+    post_expert_norm_eps=0.0,
+    weight_layout='native',
+):
+    """Fork BF16 kernel (``sm100_bf16_mega_moe_ext``): the post-expert norm and TRT-LLM weights."""
+    return _torch_ops.bf16_mega_moe_ext(
         y,
         l1_weights,
         l2_weights,
@@ -621,6 +744,7 @@ def bf16_mega_moe(
         activation_beta,
         post_expert_norm_gamma_opt,
         post_expert_norm_eps,
+        weight_layout,
     )
 
 
@@ -645,26 +769,11 @@ def bf16_mega_moe_trtllm(
     post_expert_norm_gamma_opt=None,
     post_expert_norm_eps=0.0,
 ):
-    return _torch_ops.bf16_mega_moe_trtllm(
-        y,
-        l1_weights,
-        l2_weights,
-        shared_l1_weights_opt,
-        shared_l2_weights_opt,
-        cumulative_local_expert_recv_stats,
-        sym_buffer,
-        sym_buffer_ptrs,
-        rank_idx,
-        num_max_tokens_per_rank,
-        num_experts,
-        num_topk,
-        activation,
-        activation_clamp_opt,
-        fast_math,
-        activation_alpha,
-        activation_beta,
-        post_expert_norm_gamma_opt,
-        post_expert_norm_eps,
+    return bf16_mega_moe_ext(
+        y, l1_weights, l2_weights, shared_l1_weights_opt, shared_l2_weights_opt,
+        cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
+        num_max_tokens_per_rank, num_experts, num_topk, activation, activation_clamp_opt, fast_math,
+        activation_alpha, activation_beta, post_expert_norm_gamma_opt, post_expert_norm_eps, 'trtllm',
     )
 
 
@@ -691,7 +800,9 @@ def fp4_fp4_mega_moe(
     a2_scales_opt,
     post_expert_norm_gamma_opt,
     post_expert_norm_eps,
+    weight_layout='native',
 ):
+    """FP4 x FP4 on the NVFP4 kernel (``sm100_nvfp4_mega_moe``)."""
     return _torch_ops.fp4_fp4_mega_moe(
         y,
         l1_weights_tuple[0],
@@ -717,6 +828,7 @@ def fp4_fp4_mega_moe(
         a2_scales_opt,
         post_expert_norm_gamma_opt,
         post_expert_norm_eps,
+        weight_layout,
     )
 
 
@@ -744,31 +856,12 @@ def fp4_fp4_mega_moe_trtllm(
     post_expert_norm_gamma_opt,
     post_expert_norm_eps,
 ):
-    return _torch_ops.fp4_fp4_mega_moe_trtllm(
-        y,
-        l1_weights_tuple[0],
-        l1_weights_tuple[1],
-        l2_weights_tuple[0],
-        l2_weights_tuple[1],
-        shared_l1_weights_opt,
-        shared_l2_weights_opt,
-        x_bf16_opt,
-        cumulative_local_expert_recv_stats,
-        sym_buffer,
-        sym_buffer_ptrs,
-        rank_idx,
-        num_max_tokens_per_rank,
-        num_experts,
-        num_topk,
-        list(recipe),
-        activation,
-        activation_clamp_opt,
-        fast_math,
-        l1_alphas_opt,
-        l2_alphas_opt,
-        a2_scales_opt,
-        post_expert_norm_gamma_opt,
-        post_expert_norm_eps,
+    return fp4_fp4_mega_moe(
+        y, l1_weights_tuple, l2_weights_tuple, shared_l1_weights_opt, shared_l2_weights_opt,
+        x_bf16_opt, cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
+        num_max_tokens_per_rank, num_experts, num_topk, recipe, activation, activation_clamp_opt,
+        fast_math, l1_alphas_opt, l2_alphas_opt, a2_scales_opt, post_expert_norm_gamma_opt,
+        post_expert_norm_eps, weight_layout='trtllm',
     )
 
 
@@ -838,29 +931,29 @@ def get_symm_buffer_size_for_mega_moe(
     activation,
     num_shared_experts,
 ):
-    num_bytes, layout_info = _torch_ops.get_symm_buffer_size_for_mega_moe(
-        num_ranks,
-        num_experts,
-        num_max_tokens_per_rank,
-        num_topk,
-        hidden,
-        intermediate_hidden,
-        mma_type,
-        activation,
-        num_shared_experts,
-    )
+    """The buffer of the kernel the legacy names pick: SM90's layout, the NVFP4 kernel's for ``fp4xfp4``, and
+    upstream's otherwise, with room for the post-expert norm partials of the fork BF16 kernel for ``bf16xbf16``."""
+    args = (num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden)
+    if _is_sm90():
+        return get_symm_buffer_size_for_sm90_mega_moe(*args, mma_type, activation, num_shared_experts)
+    if mma_type == 'fp4xfp4':
+        num_bytes, slice_nvfp4_buffers = get_symm_buffer_size_for_fp4_fp4_mega_moe(*args, num_shared_experts)
 
-    def slice_input_buffers(buffer):
-        return _torch_ops._slice_symm_buffer_for_mega_moe(buffer, layout_info)
-
+        def slice_input_buffers(buffer):
+            (x, x_sf, topk_idx, topk_weights, _, _, shared_l2_acts, _,
+             l1_acts, l1_acts_sf, l2_acts, l2_acts_sf, _) = slice_nvfp4_buffers(buffer)
+            return (x.view(torch.uint8), x_sf, topk_idx, topk_weights, None, None, shared_l2_acts, None,
+                    l1_acts.view(torch.uint8), l1_acts_sf, l2_acts.view(torch.uint8), l2_acts_sf)
+        return num_bytes, slice_input_buffers
+    num_bytes, slice_input_buffers = get_symm_buffer_size_for_mega_moe_inference(
+        *args, mma_type, activation, num_shared_experts)
+    if mma_type == 'bf16xbf16':
+        num_bytes += _torch_ops.get_symm_buffer_ext_bytes_for_bf16_mega_moe(num_max_tokens_per_rank, num_topk, hidden)
     return num_bytes, slice_input_buffers
 
 
-# Upstream's `_inference` names; the pre-rename names above stay for existing callers
-get_token_alignment_for_mega_moe_inference = get_token_alignment_for_mega_moe
-get_block_m_for_mega_moe_inference = get_block_m_for_mega_moe
-get_symm_buffer_size_for_mega_moe_inference = get_symm_buffer_size_for_mega_moe
-bf16_mega_moe_inference = bf16_mega_moe
+get_symm_buffer_ext_bytes_for_bf16_mega_moe = _torch_ops.get_symm_buffer_ext_bytes_for_bf16_mega_moe
+get_block_m_for_fp4_fp4_mega_moe = _torch_ops.get_block_m_for_fp4_fp4_mega_moe
 
 
 def get_symm_buffer_size_for_nvfp4_mega_moe(
@@ -882,6 +975,32 @@ def get_symm_buffer_size_for_nvfp4_mega_moe(
         intermediate_hidden,
         num_shared_experts,
         shared_bf16,
+    )
+
+    def slice_input_buffers(buffer):
+        return _torch_ops._slice_symm_buffer_for_nvfp4_mega_moe(buffer, layout_info)
+
+    return num_bytes, slice_input_buffers
+
+
+def get_symm_buffer_size_for_fp4_fp4_mega_moe(
+    num_ranks,
+    num_experts,
+    num_max_tokens_per_rank,
+    num_topk,
+    hidden,
+    intermediate_hidden,
+    num_shared_experts=0,
+):
+    """The buffer of ``fp4_fp4_mega_moe``: the NVFP4 layout with BF16 shared experts and the post-expert norm partials."""
+    num_bytes, layout_info = _torch_ops.get_symm_buffer_size_for_fp4_fp4_mega_moe(
+        num_ranks,
+        num_experts,
+        num_max_tokens_per_rank,
+        num_topk,
+        hidden,
+        intermediate_hidden,
+        num_shared_experts,
     )
 
     def slice_input_buffers(buffer):
@@ -1028,10 +1147,13 @@ _PUBLIC_API = [
     'get_symm_buffer_size_for_mega_moe', 'get_symm_buffer_size_for_mega_moe_inference',
     'fp8_fp4_mega_moe', 'fp8_fp4_mega_moe_inference',
     'bf16_mega_moe', 'bf16_mega_moe_inference', 'bf16_mega_moe_trtllm',
+    'bf16_mega_moe_ext', 'get_symm_buffer_ext_bytes_for_bf16_mega_moe',
+    'get_symm_buffer_size_for_sm90_mega_moe', 'sm90_fp8_fp4_mega_moe',
     'fp4_fp4_mega_moe', 'fp4_fp4_mega_moe_trtllm',
     'get_token_alignment_for_nvfp4_mega_moe',
     'get_block_m_for_nvfp4_mega_moe',
     'get_symm_buffer_size_for_nvfp4_mega_moe',
+    'get_symm_buffer_size_for_fp4_fp4_mega_moe', 'get_block_m_for_fp4_fp4_mega_moe',
     'nvfp4_mega_moe',
     'bf16_mega_gate',
     # FP8/FP4 GEMMs

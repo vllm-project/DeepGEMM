@@ -30,6 +30,10 @@ struct NVFP4MegaMoEBuffer {
     Buffer input_x_scales_buffer,
            l1_x_scales_buffer;
 
+    // Optional post-expert norm partials: one FP32 squared norm per 128 output columns of each (top-k slot, token),
+    // written by GEMM2's epilogue (also to a remote source rank) and published with `combine_token_buffer`
+    Buffer combine_norm_buffer;
+
     CUTLASS_HOST_DEVICE
     NVFP4MegaMoEBuffer(void* base,
                        const uint32_t& hidden,
@@ -41,7 +45,9 @@ struct NVFP4MegaMoEBuffer {
                        const uint32_t& num_ring_tokens,
                        const uint32_t& num_sf_ring_tokens,
                        const uint32_t& num_shared_experts = 0,
-                       const bool& shared_bf16 = false) {
+                       const bool& shared_bf16 = false,
+                       const bool& with_post_expert_norm = false,
+                       const bool& external_shared_input = false) {
         // Workspace
         workspace = Workspace(base, num_ranks, num_experts,
                               num_max_tokens_per_rank, num_topk, num_ring_tokens);
@@ -83,7 +89,7 @@ struct NVFP4MegaMoEBuffer {
 
         // Shared expert buffers
         shared_l1_token_buffer = Buffer(
-            shared_input_token_layout, 1, num_shared_experts > 0 ? num_max_tokens_per_rank : 0,
+            shared_input_token_layout, 1, num_shared_experts > 0 and not external_shared_input ? num_max_tokens_per_rank : 0,
             input_topk_weights_buffer.get_end_ptr());
         shared_l1_sf_buffer = Buffer(
             shared_input_sf_layout, 1, num_shared_experts > 0 ? num_max_shared_sf_tokens : 0,
@@ -125,11 +131,16 @@ struct NVFP4MegaMoEBuffer {
         l1_x_scales_buffer = Buffer(
             x_scales_layout, 1, num_ring_tokens,
             input_x_scales_buffer.get_end_ptr());
+
+        // Optional post-expert norm partials
+        combine_norm_buffer = Buffer(
+            Data(with_post_expert_norm ? hidden / 128 * sizeof(float) : 0, false), num_topk, num_max_tokens_per_rank,
+            l1_x_scales_buffer.get_end_ptr());
     }
 
     CUTLASS_HOST_DEVICE
     int64_t get_num_bytes() const {
-        return static_cast<uint8_t*>(l1_x_scales_buffer.get_end_ptr())
+        return static_cast<uint8_t*>(combine_norm_buffer.get_end_ptr())
                - reinterpret_cast<uint8_t*>(workspace.signals);
     }
 };

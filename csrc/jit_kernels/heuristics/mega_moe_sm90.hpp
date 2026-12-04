@@ -1,7 +1,8 @@
 #pragma once
 
-// Frozen SM90 Mega MoE heuristics on `layout/mega_moe.cuh` and `scheduler/mega_moe.cuh`.
-// The SM100 kernels use `mega_moe_inference.hpp`; only the MMA-kind helpers here are shared.
+// Frozen SM90 Mega MoE heuristics on `layout/mega_moe.cuh` and `scheduler/mega_moe.cuh` (fork-only, see
+// `AI/mega-moe-fork.md`). The MMA-kind helpers come from upstream's `mega_moe_inference.hpp`.
+// NOTES: `impls/sm90_fp8_fp4_mega_moe.hpp` stays byte-identical, so `apis/sm90_mega_moe.hpp` includes this header first
 
 #include <algorithm>
 #include <cmath>
@@ -22,6 +23,8 @@
 #include "../../utils/math.hpp"
 #include "sm100.hpp"
 #include "sm90.hpp"
+#include "mega_moe.hpp"
+#include "mega_moe_inference.hpp"
 
 namespace deep_gemm {
 
@@ -77,24 +80,6 @@ static int get_num_sms_for_mega_moe() {
     const auto num_sms = runtime->get_num_sms();
     DG_HOST_ASSERT(num_sms == jit->device.get_num_sms());
     return num_sms;
-}
-
-static MmaKind parse_mma_kind(const std::string& mma_type_str) {
-    if (mma_type_str == "bf16xbf16")
-        return MmaKind::BF16;
-    if (mma_type_str == "fp4xfp4")
-        return MmaKind::NVFP4;
-    DG_HOST_ASSERT(mma_type_str == "fp8xfp4" or mma_type_str == "fp8xfp8");
-    return MmaKind::MXFP8FP4;
-}
-
-static int get_num_mma_elem_bytes(const MmaKind& mma_kind) {
-    DG_HOST_ASSERT(mma_kind != MmaKind::NVFP4 and "NVFP4 elements are sub-byte, use `get_element_bits`");
-    return mma_kind == MmaKind::BF16 ? 2 : 1;
-}
-
-static bool is_mma_with_sf(const MmaKind& mma_kind) {
-    return mma_kind == MmaKind::MXFP8FP4 or mma_kind == MmaKind::NVFP4;
 }
 
 // SF group size along K: MX recipes use 32, NVFP4 uses 16

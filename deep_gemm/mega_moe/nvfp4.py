@@ -1,4 +1,5 @@
-"""Standalone NVFP4 MegaMoE API; the upstream MegaMoE interfaces are unchanged."""
+"""Fork-only NVFP4 MegaMoE APIs (see ``AI/mega-moe-fork.md``): ``nvfp4_mega_moe`` and ``fp4_fp4_mega_moe`` run one
+kernel, ``sm100_nvfp4_mega_moe``; the upstream MegaMoE interfaces are unchanged."""
 from typing import Optional, Tuple, Union
 
 import torch
@@ -7,6 +8,7 @@ import torch.distributed as dist
 from .. import _C
 from ..utils.math import align
 from .symmetric_buffer import SymmetricBuffer
+from .trtllm import validate_weight_layout
 
 
 class NVFP4SymmBuffer(SymmetricBuffer):
@@ -135,4 +137,135 @@ def nvfp4_mega_moe(y: torch.Tensor,
         activation_clamp, fast_math,
         activation_alpha, activation_beta,
         l1_alpha, l2_alpha, l2_activation_scale, use_x_scales, activation
+    )
+
+
+class FP4SymmBuffer(SymmetricBuffer):
+    """The buffer of ``fp4_fp4_mega_moe``, as built by ``SymmBuffer(mma_type='fp4xfp4')``.
+
+    The merged NVFP4 kernel's layout, with BF16 shared experts and room for the post-expert norm partials.
+    Views: ``x`` (packed E2M1 as ``uint8``, ``[T, hidden / 2]``), ``x_sf`` (4 E4M3 per ``int``, K-major),
+    ``topk_idx``, ``topk_weights``, and the ring views ``l1_acts``, ``l1_acts_sf``, ``l2_acts``, ``l2_acts_sf``.
+    The layout starts with the shared workspace, so it can alias the other MegaMoE buffers with ``base=``.
+    """
+
+    def __init__(self, group: dist.ProcessGroup,
+                 num_experts: int,
+                 num_max_tokens_per_rank: int, num_topk: int,
+                 hidden: int, intermediate_hidden: int,
+                 num_shared_experts: int = 0,
+                 activation: str = 'swiglu',
+                 base: Optional[SymmetricBuffer] = None):
+        assert activation == 'swiglu', f'FP4 x FP4 supports `swiglu` only, got `{activation}`'
+        num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_nvfp4_mega_moe())
+        self.num_experts = num_experts
+        self.num_max_tokens_per_rank = num_max_tokens_per_rank
+        self.num_topk = num_topk
+        self.hidden = hidden
+        self.intermediate_hidden = intermediate_hidden
+        self.num_shared_experts = num_shared_experts
+        self.mma_type = 'fp4xfp4'
+        self.activation = activation
+
+        num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_fp4_fp4_mega_moe(
+            group.size(), num_experts, num_max_tokens_per_rank, num_topk,
+            hidden, intermediate_hidden, num_shared_experts)
+        super().__init__(group, num_bytes, base=base)
+
+        (x, self.x_sf,
+         self.topk_idx, self.topk_weights,
+         _, _, self.shared_l2_acts, _,
+         l1_acts, self.l1_acts_sf,
+         l2_acts, self.l2_acts_sf, _) = slice_input_buffers(self.buffer)
+        self.x, self.l1_acts, self.l2_acts = (t.view(torch.uint8) for t in (x, l1_acts, l2_acts))
+        self.shared_l1_acts = self.shared_l1_acts_sf = self.shared_l2_acts_sf = None
+
+    def destroy(self) -> None:
+        self.x = self.x_sf = self.topk_idx = self.topk_weights = None
+        self.shared_l2_acts = None
+        self.l1_acts = self.l1_acts_sf = self.l2_acts = self.l2_acts_sf = None
+        super().destroy()
+
+
+def get_block_m_for_fp4_fp4_mega_moe(num_ranks: int, num_experts: int, num_max_tokens_per_rank: int,
+                                     num_tokens: int, num_topk: int) -> int:
+    """The BLOCK_M of ``fp4_fp4_mega_moe``: ``nvfp4_mega_moe``'s, except for dev's B300 EP4 decode tuning."""
+    return _C.get_block_m_for_fp4_fp4_mega_moe(
+        num_ranks, num_experts, num_max_tokens_per_rank, num_tokens, num_topk)
+
+
+def fp4_fp4_mega_moe(y: torch.Tensor,
+                     l1_weights: Tuple[torch.Tensor, torch.Tensor],
+                     l2_weights: Tuple[torch.Tensor, torch.Tensor],
+                     sym_buffer: 'FP4SymmBuffer',
+                     shared_l1_weights: Optional[torch.Tensor] = None,
+                     shared_l2_weights: Optional[torch.Tensor] = None,
+                     x_bf16: Optional[torch.Tensor] = None,
+                     cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
+                     recipe: Tuple[int, int, int] = (1, 1, 16),
+                     activation: str = 'swiglu',
+                     activation_clamp: Optional[float] = None,
+                     fast_math: bool = True,
+                     l1_alphas: Optional[torch.Tensor] = None,
+                     l2_alphas: Optional[torch.Tensor] = None,
+                     a2_scales: Optional[torch.Tensor] = None,
+                     post_expert_norm_gamma: Optional[torch.Tensor] = None,
+                     post_expert_norm_eps: float = 0.0,
+                     weight_layout: str = "native"):
+    """Run NVFP4 MegaMoE with native or explicitly prepared TRT-LLM weights (``mega_moe/trtllm.py``).
+
+    The same kernel as ``nvfp4_mega_moe``, with per-expert gate/up L1 alphas, per-expert L2 input scales folded
+    in by the kernel, BF16 shared experts reading the caller's ``x_bf16``, and the post-expert norm.
+
+    ``trtllm`` expects the shuffled SwiGLU [up; gate] weights and block-swizzled
+    packed E4M3 scales produced by TRT-LLM weight preparation, not plain tensors
+    with the same shape. L1 alphas remain in [gate, up] order. This path requires
+    SM100-family GPUs, hidden sizes divisible by 256, and no fused shared experts.
+    Currently scoped to Muse Spark, it requires ``post_expert_norm_gamma`` for
+    per-expert RMSNorm before the routing-weighted reduction. The gain must be
+    gain-centered by the caller. Tensor metadata cannot verify packed contents
+    or gate/up ordering. Native layout retains optional post-expert norm.
+    """
+    validate_weight_layout(weight_layout)
+    assert isinstance(sym_buffer, FP4SymmBuffer), 'FP4 x FP4 requires the buffer of `SymmBuffer(mma_type="fp4xfp4")`'
+    # NVFP4 x NVFP4 fused MoE: weights and activations are packed E2M1 with
+    # per-16-element E4M3 SFs. `l1_alphas`/`l2_alphas` are optional per-local-expert
+    # scales (e.g. modelopt's `weight_scale_2`), applied before the activation
+    # function (L1) and before the combine write-back (L2). `l1_alphas` is FP32 with
+    # shape `(num_local_experts, 2)` holding separate gate/up factors; `l2_alphas`
+    # is FP32 with shape `(num_local_experts, )`.
+    # `a2_scales` is an optional FP32 `(num_local_experts, )` per-expert down-proj
+    # input scale (modelopt's `input_scale`): the kernel normalizes the in-kernel
+    # intermediate NVFP4 requant block SFs by `1 / a2_scale` (keeping them in E4M3's
+    # well-represented range) and folds `a2_scale` back into the L2 alpha. Matches
+    # flashinfer/TRT-LLM's recipe; omit (or `None`) for the plain unit-scale recipe.
+    # Shared experts run in BF16 (no quantization): `shared_l1_weights` is
+    # `(2 * shared_intermediate, hidden)`, `shared_l2_weights` is
+    # `(hidden, shared_intermediate)`, and `x_bf16` provides the BF16 activations of
+    # the local tokens (the buffer's `x` is packed FP4 and cannot be reused).
+    # Under CUDA graphs, `x_bf16` must have a stable address, like `y`
+    # `post_expert_norm_gamma` turns on the post-expert norm: every expert's
+    # output is RMS-normalized before the top-k weighted reduction, instead of the
+    # routing weight being applied in the L2 epilogue. It is an FP32 `(hidden, )` gain
+    # applied *before* the RMS, so a zero-centered gamma must already have its gain
+    # center added in. Incompatible with fused shared experts, whose contribution
+    # would bypass the norm.
+    assert (shared_l1_weights is None) == (shared_l2_weights is None) == (x_bf16 is None)
+    assert post_expert_norm_gamma is None or shared_l1_weights is None, \
+        'Post-expert norm cannot be combined with fused shared experts'
+    _C.fp4_fp4_mega_moe(
+        y,
+        l1_weights, l2_weights,
+        shared_l1_weights, shared_l2_weights, x_bf16,
+        cumulative_local_expert_recv_stats,
+        sym_buffer.buffer,
+        sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
+        sym_buffer.num_max_tokens_per_rank,
+        sym_buffer.num_experts, sym_buffer.num_topk,
+        recipe,
+        activation, activation_clamp,
+        fast_math,
+        l1_alphas, l2_alphas, a2_scales,
+        post_expert_norm_gamma, post_expert_norm_eps,
+        weight_layout
     )
