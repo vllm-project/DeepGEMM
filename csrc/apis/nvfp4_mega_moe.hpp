@@ -116,7 +116,7 @@ static SymmBufferLayoutInfo build_symm_buffer_layout(
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const int& num_shared_experts = 0, const bool shared_bf16 = false,
-    const bool with_post_expert_norm = false) {
+    const bool with_post_expert_norm = false, const bool external_shared_input = false) {
     DG_HOST_ASSERT(num_ranks > 0 and num_ranks <= layout::kNumMaxRanks);
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
     DG_HOST_ASSERT(num_shared_experts >= 0);
@@ -170,7 +170,7 @@ static SymmBufferLayoutInfo build_symm_buffer_layout(
         nullptr, hidden, intermediate_hidden,
         num_ranks, num_experts, num_max_tokens_per_rank,
         num_topk, num_ring_tokens, num_sf_ring_tokens,
-        num_shared_experts, shared_bf16, with_post_expert_norm
+        num_shared_experts, shared_bf16, with_post_expert_norm, external_shared_input
     );
 
     // Check SF buffer requirements
@@ -185,7 +185,7 @@ static SymmBufferLayoutInfo build_symm_buffer_layout(
     layout_info.input_topk_idx_base = reinterpret_cast<int64_t>(mega_buffer.input_topk_idx_buffer.base);
     layout_info.input_topk_weights_base = reinterpret_cast<int64_t>(mega_buffer.input_topk_weights_buffer.base);
     layout_info.input_x_scales_base = reinterpret_cast<int64_t>(mega_buffer.input_x_scales_buffer.base);
-    layout_info.shared_l1_token_base = reinterpret_cast<int64_t>(mega_buffer.shared_l1_token_buffer.base);
+    layout_info.shared_l1_token_base = external_shared_input ? -1 : reinterpret_cast<int64_t>(mega_buffer.shared_l1_token_buffer.base);
     layout_info.shared_l1_sf_base = reinterpret_cast<int64_t>(mega_buffer.shared_l1_sf_buffer.base);
     layout_info.shared_l2_token_base = reinterpret_cast<int64_t>(mega_buffer.shared_l2_token_buffer.base);
     layout_info.shared_l2_sf_base = reinterpret_cast<int64_t>(mega_buffer.shared_l2_sf_buffer.base);
@@ -226,7 +226,7 @@ static std::tuple<int64_t, std::vector<int64_t>> get_symm_buffer_size_for_fp4_fp
     DG_HOST_ASSERT(hidden % 256 == 0 and intermediate_hidden % 256 == 0);
     const auto layout_info = build_symm_buffer_layout(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-        hidden, intermediate_hidden, num_shared_experts, num_shared_experts > 0, true);
+        hidden, intermediate_hidden, num_shared_experts, num_shared_experts > 0, true, /*external_shared_input=*/true);
     return std::make_tuple(layout_info.num_bytes, layout_info.to_int_list());
 }
 
@@ -257,7 +257,7 @@ static SymmBufferSlice slice_symm_buffer_from_layout(
         {layout_info.num_max_tokens_per_rank, layout_info.num_topk}, device,
         torch::headeronly::ScalarType::Float);
 
-    auto shared_l1_acts = layout_info.num_shared_experts > 0 ? torch_compat::from_blob(
+    auto shared_l1_acts = layout_info.num_shared_experts > 0 and layout_info.shared_l1_token_base >= 0 ? torch_compat::from_blob(
         math::advance_ptr(buffer_data, layout_info.shared_l1_token_base),
         {layout_info.num_max_tokens_per_rank, layout_info.hidden}, device,
         layout_info.shared_with_sf ? torch::headeronly::ScalarType::Float8_e4m3fn
@@ -586,7 +586,7 @@ static void fp4_fp4_mega_moe(
         num_ranks, num_experts,
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
-        num_shared_experts, num_shared_experts > 0, post_expert_norm_gamma_opt.has_value()
+        num_shared_experts, num_shared_experts > 0, post_expert_norm_gamma_opt.has_value(), /*external_shared_input=*/true
     );
     DG_HOST_ASSERT(torch_compat::nbytes(sym_buffer) >= static_cast<size_t>(layout_info.num_bytes));
     DG_HOST_ASSERT(num_experts == num_experts_);

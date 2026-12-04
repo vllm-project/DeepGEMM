@@ -693,32 +693,11 @@ def bf16_mega_moe(
     post_expert_norm_gamma_opt=None,
     post_expert_norm_eps=0.0,
 ):
-    # Fork: the post-expert norm runs on the fork BF16 kernel
-    if post_expert_norm_gamma_opt is not None:
-        return bf16_mega_moe_ext(
-            y, l1_weights, l2_weights, shared_l1_weights_opt, shared_l2_weights_opt,
-            cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
-            num_max_tokens_per_rank, num_experts, num_topk, activation, activation_clamp_opt, fast_math,
-            activation_alpha, activation_beta, post_expert_norm_gamma_opt, post_expert_norm_eps, 'native',
-        )
-    return _torch_ops.bf16_mega_moe_inference(
-        y,
-        l1_weights,
-        l2_weights,
-        shared_l1_weights_opt,
-        shared_l2_weights_opt,
-        cumulative_local_expert_recv_stats,
-        sym_buffer,
-        sym_buffer_ptrs,
-        rank_idx,
-        num_max_tokens_per_rank,
-        num_experts,
-        num_topk,
-        activation,
-        activation_clamp_opt,
-        fast_math,
-        activation_alpha,
-        activation_beta,
+    return bf16_mega_moe_ext(
+        y, l1_weights, l2_weights, shared_l1_weights_opt, shared_l2_weights_opt,
+        cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
+        num_max_tokens_per_rank, num_experts, num_topk, activation, activation_clamp_opt, fast_math,
+        activation_alpha, activation_beta, post_expert_norm_gamma_opt, post_expert_norm_eps, 'native',
     )
 
 
@@ -853,8 +832,37 @@ def fp4_fp4_mega_moe(
     )
 
 
-def fp4_fp4_mega_moe_trtllm(*args):
-    return fp4_fp4_mega_moe(*args, weight_layout='trtllm')
+def fp4_fp4_mega_moe_trtllm(
+    y,
+    l1_weights_tuple,
+    l2_weights_tuple,
+    shared_l1_weights_opt,
+    shared_l2_weights_opt,
+    x_bf16_opt,
+    cumulative_local_expert_recv_stats,
+    sym_buffer,
+    sym_buffer_ptrs,
+    rank_idx,
+    num_max_tokens_per_rank,
+    num_experts,
+    num_topk,
+    recipe,
+    activation,
+    activation_clamp_opt,
+    fast_math,
+    l1_alphas_opt,
+    l2_alphas_opt,
+    a2_scales_opt,
+    post_expert_norm_gamma_opt,
+    post_expert_norm_eps,
+):
+    return fp4_fp4_mega_moe(
+        y, l1_weights_tuple, l2_weights_tuple, shared_l1_weights_opt, shared_l2_weights_opt,
+        x_bf16_opt, cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
+        num_max_tokens_per_rank, num_experts, num_topk, recipe, activation, activation_clamp_opt,
+        fast_math, l1_alphas_opt, l2_alphas_opt, a2_scales_opt, post_expert_norm_gamma_opt,
+        post_expert_norm_eps, weight_layout='trtllm',
+    )
 
 
 use_deterministic_algorithms = _torch_ops.use_deterministic_algorithms

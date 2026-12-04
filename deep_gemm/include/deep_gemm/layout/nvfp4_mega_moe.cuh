@@ -46,7 +46,8 @@ struct NVFP4MegaMoEBuffer {
                        const uint32_t& num_sf_ring_tokens,
                        const uint32_t& num_shared_experts = 0,
                        const bool& shared_bf16 = false,
-                       const bool& with_post_expert_norm = false) {
+                       const bool& with_post_expert_norm = false,
+                       const bool& external_shared_input = false) {
         // Workspace
         workspace = Workspace(base, num_ranks, num_experts,
                               num_max_tokens_per_rank, num_topk, num_ring_tokens);
@@ -88,7 +89,7 @@ struct NVFP4MegaMoEBuffer {
 
         // Shared expert buffers
         shared_l1_token_buffer = Buffer(
-            shared_input_token_layout, 1, num_shared_experts > 0 ? num_max_tokens_per_rank : 0,
+            shared_input_token_layout, 1, num_shared_experts > 0 and not external_shared_input ? num_max_tokens_per_rank : 0,
             input_topk_weights_buffer.get_end_ptr());
         shared_l1_sf_buffer = Buffer(
             shared_input_sf_layout, 1, num_shared_experts > 0 ? num_max_shared_sf_tokens : 0,

@@ -254,7 +254,7 @@ static void __instantiate_kernel() {{
         {},
         {}, {}, {},
         {}, {}, {}, {}, {},
-        {}, {}
+        {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -283,7 +283,8 @@ static void __instantiate_kernel() {{
         config.batched_sf_pulls ? "true" : "false",
         config.decode_shaped ? "true" : "false",
         post_expert_norm_gamma != nullptr ? "true" : "false",
-        use_trtllm_weights ? "true" : "false"));
+        use_trtllm_weights ? "true" : "false",
+        is_fp4_fp4_api and num_shared_experts > 0 ? "true" : "false"));
 
     // Launch
     jit->launch(

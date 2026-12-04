@@ -54,6 +54,7 @@ template <
     bool kWithPostExpertNorm,
     // TRT-LLM weights (`layout/trtllm_weights.cuh`)
     bool kUseTrtllmWeights,
+    bool kExternalSharedInput,
     bool kSharedBF16 = cute::is_same_v<shared_dtype_t, cutlass::bfloat16_t>,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
@@ -166,7 +167,7 @@ sm100_nvfp4_mega_moe_impl(
         kNumRanks, kNumExperts,
         kNumMaxTokensPerRank, kNumTopk,
         kNumRingTokens, kNumSFRingTokens,
-        kNumSharedExperts, kSharedBF16, kWithPostExpertNorm
+        kNumSharedExperts, kSharedBF16, kWithPostExpertNorm, kExternalSharedInput
     );
     const auto workspace = buffer.workspace;
 
