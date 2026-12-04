@@ -6,15 +6,16 @@
 #include <deep_gemm/common/utils.cuh>
 #include <deep_gemm/ptx/math.cuh>
 
-// Fork-only post-expert norm, shared by `sm100_bf16_mega_moe_ext` and `sm100_nvfp4_mega_moe`.
+// Fork-only post-expert norm. All three fork kernels use `reduce_sum_sq` and `get_scale`.
 //
-// Every routed expert's BF16 output row `x` is RMS-normalized before the top-k weighted reduction:
+// BF16 and NVFP4 use a shared `gamma` inside the RMS and on the reduced output:
 //   y = gamma * sum_k(topk_weight_k * x_k * rsqrt(mean((x_k * gamma) ^ 2) + eps))
 // `gamma` (FP32, `kHidden`) is applied before the RMS, so a zero-centered gain must already have its center added.
 //   - GEMM2's epilogue writes one FP32 squared-norm partial per 128 output columns of each row next to the row
 //     (`get_partial_sum_sq` and `store_partial`); the rows' readiness release publishes them with the rows
 //   - the combine sums a row's partials (`reduce_sum_sq`), scales the row (`get_scale`) and applies `gamma` once to
 //     the reduced FP32 sum (`apply_gamma`)
+// FP8/FP4 writes partials of the unscaled row and applies a separate gain to each expert's output.
 namespace deep_gemm::epilogue::post_expert_norm {
 
 template <uint32_t kHidden>
@@ -70,7 +71,7 @@ CUTLASS_DEVICE float reduce_sum_sq(const float* partials, const uint32_t& lane_i
     return math::warp_reduce_sum<32>(sum_sq);
 }
 
-// Combine: the scale of a routed row, `rsqrt(mean((x * gamma) ^ 2) + eps) * topk_weight`
+// Combine: the scale of a routed row, `rsqrt(sum_sq / kHidden + eps) * topk_weight`
 template <uint32_t kHidden>
 CUTLASS_DEVICE float get_scale(const float& sum_sq, const float& eps, const float& topk_weight) {
     return rsqrtf(sum_sq / static_cast<float>(kHidden) + eps) * topk_weight;

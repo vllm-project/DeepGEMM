@@ -110,6 +110,8 @@ def _emu_gemm(a: torch.Tensor, sa: torch.Tensor, b: torch.Tensor, sb: torch.Tens
 
 
 def _apply_activation(l1_y: torch.Tensor, weights: torch.Tensor, args: argparse.Namespace) -> torch.Tensor:
+    if args.activation == 'relu2':
+        return l1_y.relu().square().bfloat16().float() * weights[:, None]
     # SwiGLU clamps the gate before SiLU, SwiGLU-step the SiLU output (with alpha 1 and beta 0)
     # SiTU is `alpha * tanh(gate / alpha) * sigmoid(gate) * up`, with `up` as `beta * tanh(up / beta)` if beta > 0, no clamp
     gate, up = l1_y.chunk(2, dim=-1)
@@ -185,7 +187,14 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     num_max_tokens_per_rank = args.num_max_tokens_per_rank
     num_tokens = max(0, args.num_max_tokens_per_rank - random.randint(0, args.num_max_removed_tokens)) \
         if args.num_tokens == 0 else args.num_tokens
+    if rank_idx == args.empty_rank:
+        num_tokens = 0
     num_shared_experts = args.num_shared_experts
+    is_relu2 = args.activation == 'relu2'
+    shared_bf16 = args.shared_dtype == 'bf16'
+    with_per_expert_norm = not is_bf16xbf16 and bool(args.post_expert_norm)
+    is_fp8_ext = is_relu2 or with_per_expert_norm
+    l1_factor = 1 if is_relu2 else 2
     num_experts, num_topk = args.num_experts, args.num_topk
     num_experts_per_rank = num_experts // num_ranks
     hidden, intermediate_hidden = args.hidden, args.intermediate_hidden
@@ -197,10 +206,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     fp32_output = output_dtype == torch.float32
     assert not (fp32_output and is_bf16xbf16), 'FP32 output requires FP8/FP4 Mega MoE'
     use_trtllm_weights = args.weight_layout == 'trtllm'
-    assert is_bf16xbf16 or not (args.post_expert_norm or use_trtllm_weights), \
-        'The post-expert norm and TRT-LLM weights are BF16-only here (FP4 x FP4: test_nvfp4_mega_moe.py)'
-    assert not (args.post_expert_norm or use_trtllm_weights) or num_shared_experts == 0, \
-        'The post-expert norm and TRT-LLM weights take no shared experts'
+    assert not use_trtllm_weights or is_bf16xbf16
+    assert not (is_bf16xbf16 and (args.post_expert_norm or use_trtllm_weights)) or num_shared_experts == 0
+    assert not is_fp8_ext or (arch_major == 10 and not is_bf16xbf16)
+    assert not shared_bf16 or (is_relu2 and num_shared_experts > 0)
     assert args.activation != 'situ' or not is_bf16xbf16, 'SiTU requires FP8/FP4 Mega MoE'
     assert arch_major != 9 or not (is_bf16xbf16 or args.activation == 'situ' or args.rms_norm or fp32_output), \
         'BF16, SiTU, RMSNorm and FP32 output are SM100-only'
@@ -210,6 +219,14 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     is_block_sf = arch_major == 9 and args.mma_type == 'fp8xfp8'
     post_expert_norm_gamma = 0.5 + torch.arange(hidden, device='cuda', dtype=torch.float) / hidden
     post_expert_norm_eps = 1e-6
+    if with_per_expert_norm:
+        rows = num_experts + int(num_shared_experts > 0)
+        all_scales = post_expert_norm_gamma[None, :] * torch.linspace(0.75, 1.25, rows, device='cuda')[:, None]
+        begin = rank_idx * num_experts_per_rank
+        local_scales = all_scales[begin:begin + num_experts_per_rank]
+        if num_shared_experts > 0:
+            local_scales = torch.cat((local_scales, all_scales[-1:]))
+        local_scales = local_scales.contiguous()
 
     # Allocate symmetric memory
     buffer = deep_gemm.get_symm_buffer_for_mega_moe(
@@ -218,7 +235,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         hidden, intermediate_hidden,
         num_shared_experts=num_shared_experts,
         mma_type=args.mma_type,
-        activation=args.activation
+        activation=args.activation,
+        shared_dtype=torch.bfloat16 if shared_bf16 else None,
+        with_post_expert_norm=with_per_expert_norm,
     )
     # SM90 ranks choose one BLOCK_M from the mean tokens per rank
     num_tokens_for_block_m = num_tokens
@@ -228,6 +247,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         num_tokens_for_block_m = ceil_div(num_total_tokens.item(), num_ranks)
     block_m = deep_gemm.get_block_m_for_mega_moe(
         num_ranks, num_experts, buffer.num_max_tokens_per_rank, num_tokens_for_block_m, num_topk, args.mma_type)
+    if args.hot_routing:
+        total = torch.tensor([num_tokens], device='cuda')
+        dist.all_reduce(total, group=group)
+        assert total.item() > buffer.l1_acts.size(0), 'The hot expert must wrap the routed ring'
 
     # Cast weights into FP4 or FP8 values with per-`gran_k` UE8M0 exponents, or FP8 with FP32 128x128 block scales
     def _cast_weights(bf16_weights: torch.Tensor, is_fp8: bool, gran_k_w: int) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -260,11 +283,13 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         global x, ref_x, shared_l1_x_sf, topk_idx, topk_weights, l1_weights, l2_weights, ref_l1_weights, ref_l2_weights
         global transformed_l1_weights, transformed_l2_weights, trtllm_l1_weights, trtllm_l2_weights, rms_weights
         global ref_shared_weights, transformed_shared_l1_weights, transformed_shared_l2_weights
-        global cumulative_local_expert_recv_stats_fused, initial_cumulative_local_expert_recv_stats_fused
+        global cumulative_local_expert_recv_stats_fused, initial_cumulative_local_expert_recv_stats_fused, x_bf16
         x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
+        if shared_bf16:
+            x_bf16 = torch.randn_like(x)
         # Weights scaled to unit-variance outputs
         l1_weights = torch.randn(
-            (num_experts_per_rank, intermediate_hidden * 2, hidden), dtype=torch.bfloat16, device='cuda') * hidden ** -0.5
+            (num_experts_per_rank, intermediate_hidden * l1_factor, hidden), dtype=torch.bfloat16, device='cuda') * hidden ** -0.5
         l2_weights = torch.randn(
             (num_experts_per_rank, hidden, intermediate_hidden), dtype=torch.bfloat16, device='cuda') * intermediate_hidden ** -0.5
         scores = torch.randn((num_tokens, num_experts), dtype=torch.float, device='cuda')
@@ -276,6 +301,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             # Small outputs make the epsilon count
             topk_weights = topk_weights.softmax(dim=-1)
             l2_weights *= 1e-3
+        if args.hot_routing:
+            topk_idx[:, 0] = 0
+            topk_idx[:, 1:] = -1
+            topk_weights[:, 1:] = 0
         if args.masked_ratio > 0:
             rand_mask = torch.rand_like(topk_idx, dtype=torch.float)
             topk_idx.masked_fill_(rand_mask < args.masked_ratio, -1)
@@ -283,7 +312,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
         if num_shared_experts > 0:
             shared_l1_weights = torch.randn(
-                (1, shared_intermediate_hidden * 2, hidden), dtype=torch.bfloat16, device='cuda') * hidden ** -0.5
+                (1, shared_intermediate_hidden * l1_factor, hidden), dtype=torch.bfloat16, device='cuda') * hidden ** -0.5
             shared_l2_weights = torch.randn(
                 (1, hidden, shared_intermediate_hidden), dtype=torch.bfloat16, device='cuda') * shared_intermediate_hidden ** -0.5
 
@@ -300,7 +329,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             # SM90 SF words hold the FP32 scales, SM100 ones the UE8M0 exponents of 4 groups
             x_sf = x_scales.contiguous() if arch_major == 9 else (x_scales.view(torch.int) >> 23).to(torch.uint8).view(torch.int)
             x, ref_x = (x_fp8, x_sf), (x_fp8, x_scales)
-            if num_shared_experts > 0:
+            if num_shared_experts > 0 and not shared_bf16:
                 shared_l1_x_sf = _to_shared_mega_moe_inference_sf_layout(x_sf, block_m, buffer.shared_l1_acts_sf.shape[0])
 
             # Routed weights with per-32 scales, the shared expert's per `gran_k`
@@ -309,7 +338,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             ref_l2_weights = _cast_weights(l2_weights, is_fp8, 32)
             l1_weights, l2_weights = ((w, _to_kernel_sf(w_sf)) for w, w_sf in (ref_l1_weights, ref_l2_weights))
             ref_l1_weights, ref_l2_weights = (tuple(zip(*w)) for w in (ref_l1_weights, ref_l2_weights))
-            if num_shared_experts > 0:
+            if shared_bf16:
+                shared_l1_weights, shared_l2_weights = shared_l1_weights[0], shared_l2_weights[0]
+                ref_shared_weights = (shared_l1_weights, shared_l2_weights)
+            elif num_shared_experts > 0:
                 ref_shared_weights = tuple((w[0], w_sf[0]) for w, w_sf in (
                     _cast_weights(shared_l1_weights, True, gran_k), _cast_weights(shared_l2_weights, True, gran_k)))
                 shared_l1_weights, shared_l2_weights = ((w, _to_kernel_sf(w_sf)) for w, w_sf in ref_shared_weights)
@@ -341,7 +373,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         else:
             buffer.x[:num_tokens].copy_(x[0])
             buffer.x_sf[:num_tokens].copy_(x[1])
-            if num_shared_experts > 0:
+            if num_shared_experts > 0 and not shared_bf16:
                 _copy_fp8_sf(buffer.shared_l1_acts_sf, shared_l1_x_sf, num_tokens)
         buffer.topk_idx[:num_tokens].copy_(topk_idx)
         buffer.topk_weights[:num_tokens].copy_(topk_weights)
@@ -369,6 +401,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 kernel_kwargs.update(post_expert_norm_gamma=post_expert_norm_gamma, post_expert_norm_eps=post_expert_norm_eps)
         else:
             kernel_kwargs.update(rms_weights=rms_weights if args.rms_norm else None, rms_eps=args.rms_eps)
+        if with_per_expert_norm:
+            kernel_kwargs.update(post_expert_norm_scales=local_scales, post_expert_norm_eps=post_expert_norm_eps)
+        if shared_bf16:
+            kernel_kwargs.update(x_bf16=x_bf16)
         if arch_major == 9:
             kernel_kwargs.update(num_tokens_for_block_m=num_tokens_for_block_m)
         if num_shared_experts > 0:
@@ -378,6 +414,11 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             )
         (deep_gemm.bf16_mega_moe if is_bf16xbf16 else deep_gemm.fp8_fp4_mega_moe)(**kernel_kwargs)
         return y, cumulative_local_expert_recv_stats_fused
+
+    def post_expert_norm(y, scales, weights):
+        y = y.float()
+        gain = torch.rsqrt(y.square().mean(dim=-1, keepdim=True) + post_expert_norm_eps) * weights[..., None]
+        return (y * scales).bfloat16().float() * gain
 
     # PyTorch reference
     def run_reference():
@@ -404,14 +445,21 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 slot_y[tokens, slots] = expert(*(t[tokens] for t in all_x), ref_l1_weights[i], ref_l2_weights[i], weights)
         dist.all_reduce(slot_y, group=group)
         slot_y = slot_y[begin:begin + num_tokens].float()
-        if args.post_expert_norm:
+        if with_per_expert_norm:
+            slot_y = post_expert_norm(slot_y, all_scales[topk_idx.clamp_min(0)], topk_weights)
+        elif args.post_expert_norm:
             scaled = slot_y * post_expert_norm_gamma
             slot_y = scaled * torch.rsqrt(scaled.square().mean(dim=-1, keepdim=True) + post_expert_norm_eps) * topk_weights[..., None]
 
         # The combine: the shared expert, then the slots in top-k order, in FP32; RMSNorm normalizes the output-dtype sum
         y = torch.zeros((num_tokens, hidden), dtype=torch.float, device='cuda')
         if num_shared_experts > 0:
-            y += expert(*ref_x, *ref_shared_weights, torch.ones(num_tokens, device='cuda')).float()
+            weights = torch.ones(num_tokens, device='cuda')
+            shared_y = (_bf16_expert(x_bf16, *ref_shared_weights, weights, args)
+                        if shared_bf16 else expert(*ref_x, *ref_shared_weights, weights))
+            if with_per_expert_norm:
+                shared_y = post_expert_norm(shared_y, all_scales[-1], weights)
+            y += shared_y.float()
         for i in range(num_topk):
             y += slot_y[:, i]
         y = y.to(output_dtype)
@@ -457,6 +505,24 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         assert diff < max_diff and max_token_diff < max_token_diff_limit, f'calc_diff={diff}, max_token_diff={max_token_diff}'
         if (i + 1) % 100 == 0 or i == num_correctness_tests - 1:
             dist_print(f' > Correctness test #{i + 1}/{num_correctness_tests} passed', once_in_node=True)
+    if is_fp8_ext:
+        # Keep graph addresses fixed while the same token changes destination rank.
+        original = topk_idx.clone()
+        shift = num_experts_per_rank if num_ranks > 1 else 1
+        rotated = torch.where(original >= 0, (original + shift) % num_experts, original)
+        inputs = (original, rotated)
+        eager = []
+        for routes in inputs:
+            topk_idx.copy_(routes)
+            eager.append(run_fused()[0].clone())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual, _ = run_fused()
+        for i in range(4):
+            topk_idx.copy_(inputs[i % 2])
+            graph.replay()
+            assert torch.equal(actual, eager[i % 2]), f'CUDA graph replay {i} differs from eager'
+        dist_print('CUDA graph replay with changing expert IDs passed', once_in_node=True)
     dist_print(once_in_node=True)
 
     # Exit
@@ -478,8 +544,7 @@ if __name__ == '__main__':
     parser.add_argument('--hidden', type=int, default=7168, help='Hidden size')
     parser.add_argument('--intermediate-hidden', type=int, default=3072, help='Intermediate hidden size')
     parser.add_argument('--num-shared-experts', type=int, default=1, help='Number of shared experts (use 0 to disable)')
-    parser.add_argument('--activation', type=str, default='swiglu', choices=('swiglu', 'swiglustep', 'situ'),
-                        help='Activation: SwiGLU, SwiGLU with the clamp after SiLU, or SiTU')
+    parser.add_argument('--activation', type=str, default='swiglu', choices=('swiglu', 'swiglustep', 'situ', 'relu2'))
     parser.add_argument('--activation-clamp', type=float, default=10, help='Clamp value for activation')
     parser.add_argument('--activation-alpha', type=float, default=1.0, help='SwiGLU: gate * sigmoid(alpha * gate); SiTU alpha')
     parser.add_argument('--activation-beta', type=float, default=0.0, help='SwiGLU: (up + beta); SiTU beta')
@@ -492,7 +557,10 @@ if __name__ == '__main__':
     parser.add_argument('--output-dtype', choices=('bf16', 'fp32'), default='bf16', help='Output y (and RMSNorm weight) dtype')
     parser.add_argument('--mma-type', type=str, default='fp8xfp4', choices=('fp8xfp4', 'fp8xfp8', 'bf16xbf16'))
     parser.add_argument('--post-expert-norm', type=int, default=0, choices=(0, 1),
-                        help='BF16: RMS-normalize every expert output before the top-k reduction (0 or 1, default: 0)')
+                        help='RMS-normalize every expert output before the top-k reduction')
+    parser.add_argument('--shared-dtype', default='fp8', choices=('fp8', 'bf16'))
+    parser.add_argument('--empty-rank', type=int, default=-1)
+    parser.add_argument('--hot-routing', action='store_true', help='Route an entire batch to one expert and require ring wrap')
     parser.add_argument('--weight-layout', type=str, default='native', choices=('native', 'trtllm'),
                         help='BF16: weights as `transform_weights_for_mega_moe` or TensorRT-LLM leaves them')
 
@@ -500,6 +568,8 @@ if __name__ == '__main__':
     parser.add_argument('--num-correctness-tests', type=int, default=None, help='Pressure test')
     parser.add_argument('--local-rank-idx', type=int, default=None, help='Run as single process with this local rank')
     args = parser.parse_args()
+    if args.activation == 'relu2':
+        args.activation_clamp = None
 
     if args.local_rank_idx is not None:
         # Single-process mode: each process is launched separately
