@@ -299,6 +299,11 @@ static MegaMoEConfig get_mega_moe_config(
         DG_HOST_ASSERT(num_bytes_per_pull % 2 == 0);
         num_bytes_per_pull /= 2;
     }
+    // Free shared memory for an extra pipeline stage on larger SM90 FP8
+    // tiles. Keep the original pull size on small tiles.
+    constexpr int kSM90FP8PullBytes = 2048;
+    if (is_sm90 and routed_fp8 and block_m >= 64 and num_bytes_per_pull % kSM90FP8PullBytes == 0)
+        num_bytes_per_pull = kSM90FP8PullBytes;
 
     // Pipeline
     // SM90 ping-pong: each math warpgroup computes whole tasks, so its epilogue overlaps the other's mainloop
