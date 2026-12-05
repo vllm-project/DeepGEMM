@@ -141,9 +141,10 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     DG_STATIC_ASSERT(kNumNonMathThreads == 128, "Invalid number of non-math threads");
     DG_STATIC_ASSERT(kNumMathThreads == 256, "Invalid number of math threads");
     DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
-    // Pull-dedup packs token_topk_idx into 16 bits and staging_slot + 1 into 15 bits of the source entry
-    DG_STATIC_ASSERT(not kEnablePullDedup or kNumMaxTokensPerRank * kNumTopk <= 65536u, "Pull-dedup entry overflows 16 bits");
-    DG_STATIC_ASSERT(not kEnablePullDedup or kNumMaxTokensPerRank <= 32766u, "Pull-dedup staging slot overflows 15 bits");
+    // Pull-dedup packs only the alias flag into the source entry; the staging
+    // slot lives in the per-(source rank, token) map and is looked up at pull
+    // time, so there is no packing limit on num_max_tokens_per_rank
+    DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
 
     // Thread indices
     const uint32_t cta_rank_in_cluster = cute::block_rank_in_cluster();
@@ -502,25 +503,21 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 DG_DEVICE_ASSERT(num_dst_experts > 0);
                 if (num_dst_experts > 1) {
                     const bool is_alias = expert_idx != min_expert;
-                    uint32_t staging_slot = 0;
                     if (not is_alias) {
-                        staging_slot = ptx::atomic_add_sys_u32(
+                        // Primary: allocate a staging slot and publish slot+1 in
+                        // the map for aliases and for the pull-side lookup. The
+                        // alias bit is set only in the entry; the slot is not packed.
+                        const uint32_t staging_slot = ptx::atomic_add_sys_u32(
                             sym_buffer.map(workspace.get_pull_dedup_staging_counter_ptr(sym_buffer.rank_idx),
                                            dst_rank_idx), 1u);
                         ptx::st_rel_sys_u32(sym_buffer.map(
                             workspace.get_pull_dedup_map_ptr(sym_buffer.rank_idx, src_token_idx), dst_rank_idx),
                             staging_slot + 1);
-                    } else {
-                        const auto map_ptr = sym_buffer.map(
-                            workspace.get_pull_dedup_map_ptr(sym_buffer.rank_idx, src_token_idx), dst_rank_idx);
-                        uint32_t v = ptx::ld_acq_sys(map_ptr);
-                        while (v == 0u)
-                            v = ptx::ld_acq_sys(map_ptr);
-                        staging_slot = v - 1;
                     }
-                    // bits[31]=is_alias, bits[30:16]=staging_slot+1, bits[15:0]=token_topk_idx
-                    entry = token_topk_idx | (static_cast<uint32_t>(is_alias) << 31) |
-                        ((staging_slot + 1) << 16);
+                    // bits[31]=is_alias, bits[30:0]=token_topk_idx. The staging
+                    // slot is not packed: pass 2 stores slot+1 in the map, and
+                    // the pull side reads it back (map value 0 = no dedup info).
+                    entry = token_topk_idx | (static_cast<uint32_t>(is_alias) << 31);
                 }
             }
             *sym_buffer.map(dst_ptr, dst_rank_idx) = entry;
@@ -668,17 +665,19 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             // Read source token-topk index (written by remote dispatch via NVLink)
             const uint32_t src_entry = *workspace.get_src_token_topk_idx_ptr(
                 current_expert_idx, current_rank_in_expert_idx, token_idx_in_rank);
-            // Pull-dedup entry: bits[31]=is_alias, bits[30:16]=staging_slot+1,
-            // bits[15:0]=token_topk_idx. A plain entry (no dedup info) has all
-            // high bits clear.
+            // Pull-dedup entry: bit31=is_alias, bits[30:0]=token_topk_idx. The
+            // staging slot comes from the map instead of the entry, so tokens
+            // are not limited by a packed field width.
             const bool dedup_is_alias = kEnablePullDedup ? ((src_entry >> 31) != 0u) : false;
-            const bool dedup_has_info = kEnablePullDedup ? ((src_entry >> 16) != 0u) : false;
-            // Mask out the is_alias bit (bit31 -> bit15 after the shift): aliases
-            // would otherwise read a staging slot 0x8000 beyond the primary's
-            const uint32_t dedup_staging_slot = dedup_has_info ? (((src_entry >> 16) & 0x7fffu) - 1u) : 0u;
-            const uint32_t src_token_topk_idx = kEnablePullDedup ? (src_entry & 0xffffu) : src_entry;
+            const uint32_t src_token_topk_idx = kEnablePullDedup ? (src_entry & 0x7fffffffu) : src_entry;
             const uint32_t src_token_idx = src_token_topk_idx / kNumTopk;
             const uint32_t src_topk_idx = src_token_topk_idx % kNumTopk;
+            // Map value: 0 = no dedup info (single expert on this rank),
+            // otherwise staging slot + 1
+            const uint32_t dedup_map_value = kEnablePullDedup ?
+                *workspace.get_pull_dedup_map_ptr(current_rank_in_expert_idx, src_token_idx) : 0u;
+            const bool dedup_has_info = dedup_map_value != 0u;
+            const uint32_t dedup_staging_slot = dedup_map_value - 1u;
 
             // Hidden bytes are divided into chunks
             constexpr uint32_t kNumChunks = kHidden / kNumBytesPerPull;
@@ -731,9 +730,9 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     const auto staging_token_ptr = buffer.staging_token_buffer
                         .get_data_buffer(static_cast<uint64_t>(current_rank_in_expert_idx) * kNumMaxTokensPerRank +
                                          dedup_staging_slot)
-                        .get_base_ptr<uint4>();
+                        .template get_base_ptr<uint4>();
                     const auto pool_token_ptr = buffer.l1_token_buffer
-                        .get_data_buffer(pool_token_idx % kNumRingTokens).get_base_ptr<uint4>();
+                        .get_data_buffer(pool_token_idx % kNumRingTokens).template get_base_ptr<uint4>();
                     constexpr uint32_t kNumUint4 = kHidden / sizeof(uint4);
                     for (uint32_t i = lane_idx; i < kNumUint4; i += 32)
                         pool_token_ptr[i] = staging_token_ptr[i];
