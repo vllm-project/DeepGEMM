@@ -93,6 +93,7 @@ template <
     bool kFastMath,
     bool kPingPong,
     bool kRoutedFP8,
+    bool kEnablePullDedup,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
@@ -139,6 +140,10 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     DG_STATIC_ASSERT(kNumDispatchThreads == 128, "Invalid number of dispatch threads");
     DG_STATIC_ASSERT(kNumNonMathThreads == 128, "Invalid number of non-math threads");
     DG_STATIC_ASSERT(kNumMathThreads == 256, "Invalid number of math threads");
+    DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
+    // Pull-dedup packs only the alias flag into the source entry; the staging
+    // slot lives in the per-(source rank, token) map and is looked up at pull
+    // time, so there is no packing limit on num_max_tokens_per_rank
     DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
 
     // Thread indices
@@ -474,7 +479,48 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             const auto dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
             const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
                 expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
-            *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
+            uint32_t entry = token_topk_idx;
+            if constexpr (kEnablePullDedup) {
+                // Deterministic primary = the lowest expert of this token on the
+                // dst rank, so the primary's pool position is below every alias's
+                // (no cycle: aliases never wait on a ring slot held by the primary).
+                // The staging slot is encoded +1 so a plain entry (no dedup info)
+                // stays distinguishable from slot 0. Map/counters are reset by the
+                // cleanup pass each launch.
+                const uint32_t src_token_idx = token_topk_idx / kNumTopk;
+                const auto topk_row = buffer.input_topk_idx_buffer.get_base_ptr<int64_t>() +
+                    static_cast<uint64_t>(src_token_idx) * kNumTopk;
+                int min_expert = -1;
+                uint32_t num_dst_experts = 0;
+                #pragma unroll
+                for (uint32_t j = 0; j < kNumTopk; ++ j) {
+                    const int e = static_cast<int>(topk_row[j]);
+                    if (e >= 0 and e / kNumExpertsPerRank == dst_rank_idx) {
+                        min_expert = min_expert < 0 ? e : (e < min_expert ? e : min_expert);
+                        ++ num_dst_experts;
+                    }
+                }
+                DG_DEVICE_ASSERT(num_dst_experts > 0);
+                if (num_dst_experts > 1) {
+                    const bool is_alias = expert_idx != min_expert;
+                    if (not is_alias) {
+                        // Primary: allocate a staging slot and publish slot+1 in
+                        // the map for aliases and for the pull-side lookup. The
+                        // alias bit is set only in the entry; the slot is not packed.
+                        const uint32_t staging_slot = ptx::atomic_add_sys_u32(
+                            sym_buffer.map(workspace.get_pull_dedup_staging_counter_ptr(sym_buffer.rank_idx),
+                                           dst_rank_idx), 1u);
+                        ptx::st_rel_sys_u32(sym_buffer.map(
+                            workspace.get_pull_dedup_map_ptr(sym_buffer.rank_idx, src_token_idx), dst_rank_idx),
+                            staging_slot + 1);
+                    }
+                    // bits[31]=is_alias, bits[30:0]=token_topk_idx. The staging
+                    // slot is not packed: pass 2 stores slot+1 in the map, and
+                    // the pull side reads it back (map value 0 = no dedup info).
+                    entry = token_topk_idx | (static_cast<uint32_t>(is_alias) << 31);
+                }
+            }
+            *sym_buffer.map(dst_ptr, dst_rank_idx) = entry;
         });
 
         // Grid sync
@@ -617,10 +663,21 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             }
 
             // Read source token-topk index (written by remote dispatch via NVLink)
-            const uint32_t src_token_topk_idx = *workspace.get_src_token_topk_idx_ptr(
+            const uint32_t src_entry = *workspace.get_src_token_topk_idx_ptr(
                 current_expert_idx, current_rank_in_expert_idx, token_idx_in_rank);
+            // Pull-dedup entry: bit31=is_alias, bits[30:0]=token_topk_idx. The
+            // staging slot comes from the map instead of the entry, so tokens
+            // are not limited by a packed field width.
+            const bool dedup_is_alias = kEnablePullDedup ? ((src_entry >> 31) != 0u) : false;
+            const uint32_t src_token_topk_idx = kEnablePullDedup ? (src_entry & 0x7fffffffu) : src_entry;
             const uint32_t src_token_idx = src_token_topk_idx / kNumTopk;
             const uint32_t src_topk_idx = src_token_topk_idx % kNumTopk;
+            // Map value: 0 = no dedup info (single expert on this rank),
+            // otherwise staging slot + 1
+            const uint32_t dedup_map_value = kEnablePullDedup ?
+                *workspace.get_pull_dedup_map_ptr(current_rank_in_expert_idx, src_token_idx) : 0u;
+            const bool dedup_has_info = dedup_map_value != 0u;
+            const uint32_t dedup_staging_slot = dedup_map_value - 1u;
 
             // Hidden bytes are divided into chunks
             constexpr uint32_t kNumChunks = kHidden / kNumBytesPerPull;
@@ -660,16 +717,39 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 cute::tma_store_arrive();
                 ptx::tma_store_wait<0>();
             };
-            if (cute::elect_one_sync()) {
-                #pragma unroll
-                for (uint32_t i = 0; i < kNumChunks; ++ i) {
-                    ptx::tma_load_1d(
-                        pull_buffer.get_base_ptr(),
-                        math::advance_ptr(src_base_ptr, i * kNumBytesPerPull),
-                        pull_mbarrier, kNumBytesPerPull
-                    );
-                    ptx::mbarrier_arrive_and_set_tx(pull_mbarrier, kNumBytesPerPull);
-                    i != (kNumChunks - 1) ? issue_and_wait_pull_store(i) : void();
+            if constexpr (kEnablePullDedup) {
+                if (dedup_is_alias) {
+                    // Fan out from the primary's staging copy: wait for the staging
+                    // copy to land, then copy it out of the local staging ring
+                    // (HBM only, no NVLink round trip).
+                    const auto ready_ptr = workspace.get_pull_dedup_staging_ready_ptr(
+                        current_rank_in_expert_idx, dedup_staging_slot);
+                    uint32_t ready = ptx::ld_acq_sys(ready_ptr);
+                    while (ready == 0u)
+                        ready = ptx::ld_acq_sys(ready_ptr);
+                    const auto staging_token_ptr = buffer.staging_token_buffer
+                        .get_data_buffer(static_cast<uint64_t>(current_rank_in_expert_idx) * kNumMaxTokensPerRank +
+                                         dedup_staging_slot)
+                        .template get_base_ptr<uint4>();
+                    const auto pool_token_ptr = buffer.l1_token_buffer
+                        .get_data_buffer(pool_token_idx % kNumRingTokens).template get_base_ptr<uint4>();
+                    constexpr uint32_t kNumUint4 = kHidden / sizeof(uint4);
+                    for (uint32_t i = lane_idx; i < kNumUint4; i += 32)
+                        pool_token_ptr[i] = staging_token_ptr[i];
+                }
+            }
+            if (not dedup_is_alias) {
+                if (cute::elect_one_sync()) {
+                    #pragma unroll
+                    for (uint32_t i = 0; i < kNumChunks; ++ i) {
+                        ptx::tma_load_1d(
+                            pull_buffer.get_base_ptr(),
+                            math::advance_ptr(src_base_ptr, i * kNumBytesPerPull),
+                            pull_mbarrier, kNumBytesPerPull
+                        );
+                        ptx::mbarrier_arrive_and_set_tx(pull_mbarrier, kNumBytesPerPull);
+                        i != (kNumChunks - 1) ? issue_and_wait_pull_store(i) : void();
+                    }
                 }
             }
             __syncwarp();
@@ -685,6 +765,11 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             const auto remote_sf_ptr = sym_buffer.map(
                 buffer.input_sf_buffer.get_data_buffer(src_token_idx).get_base_ptr<uint32_t>(),
                 current_rank_in_expert_idx);
+            const auto staging_sf_ptr = dedup_is_alias ?
+                (buffer.staging_sf_buffer.get_base_ptr<uint32_t>() +
+                 (static_cast<uint64_t>(current_rank_in_expert_idx) * kNumMaxTokensPerRank +
+                  dedup_staging_slot) * kNumSFUint32) :
+                remote_sf_ptr;
             const auto local_sf_ptr = buffer.l1_sf_buffer.get_base_ptr<uint32_t>();
             const auto sf_ring_token_idx = ring_block_idx * SF_BLOCK_M +
                 transform_sf_token_idx(token_idx_in_block);
@@ -692,7 +777,22 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             for (uint32_t i = 0; i < math::constexpr_ceil_div(kNumSFUint32, 32u); ++ i) {
                 const uint32_t j = i * 32 + lane_idx;
                 if (j < kNumSFUint32)
-                    local_sf_ptr[j * kNumSFRingTokens + sf_ring_token_idx] = remote_sf_ptr[j];
+                    local_sf_ptr[j * kNumSFRingTokens + sf_ring_token_idx] = staging_sf_ptr[j];
+            }
+            // Primary: stage the SF for aliases as well (plain store, covered by
+            // the ready-flag release below)
+            if constexpr (kEnablePullDedup) {
+                if (dedup_has_info and not dedup_is_alias) {
+                    const auto dst_staging_sf_ptr = buffer.staging_sf_buffer.get_base_ptr<uint32_t>() +
+                        (static_cast<uint64_t>(current_rank_in_expert_idx) * kNumMaxTokensPerRank +
+                         dedup_staging_slot) * kNumSFUint32;
+                    #pragma unroll
+                    for (uint32_t i = 0; i < math::constexpr_ceil_div(kNumSFUint32, 32u); ++ i) {
+                        const uint32_t j = i * 32 + lane_idx;
+                        if (j < kNumSFUint32)
+                            dst_staging_sf_ptr[j] = remote_sf_ptr[j];
+                    }
+                }
             }
             __syncwarp();
 
@@ -704,8 +804,28 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 *workspace.get_token_src_metadata_ptr(pool_token_idx) =
                     {current_rank_in_expert_idx, src_token_idx, src_topk_idx};
 
-                // Complete last chunk's store
-                issue_and_wait_pull_store(kNumChunks - 1);
+                if (not dedup_is_alias) {
+                    // Complete last chunk's store
+                    issue_and_wait_pull_store(kNumChunks - 1);
+                    if constexpr (kEnablePullDedup) {
+                        if (dedup_has_info) {
+                            // Primary: double-store the smem content into the staging
+                            // slot so aliases can fan out from local memory
+                            const auto staging_token_ptr = buffer.staging_token_buffer
+                                .get_data_buffer(static_cast<uint64_t>(current_rank_in_expert_idx) *
+                                                 kNumMaxTokensPerRank + dedup_staging_slot)
+                                .get_base_ptr();
+                            ptx::tma_store_1d(staging_token_ptr, pull_buffer.get_base_ptr(), kNumBytesPerPull);
+                            cute::tma_store_arrive();
+                            ptx::tma_store_wait<0>();
+                            // Publish: token TMA store is waited, staging SF writes
+                            // completed before this warp's __syncwarp above
+                            ptx::st_rel_sys_u32(
+                                workspace.get_pull_dedup_staging_ready_ptr(
+                                    current_rank_in_expert_idx, dedup_staging_slot), 1u);
+                        }
+                    }
+                }
                 const bool is_last_token = (token_idx == expert_end_idx - 1);
                 ordered_ptx::red_add_rel(
                     workspace.get_l1_full_count_ptr(ring_block_idx),
@@ -768,6 +888,22 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     *workspace.get_l2_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
                 }
                 __syncwarp();
+            }
+        }
+
+        // Reset pull-dedup state for the next launch (map, staging counters, ready flags)
+        if constexpr (kEnablePullDedup) {
+            if (sm_idx == 0) {
+                for (uint32_t i = thread_idx; i < kNumRanks; i += kNumDispatchThreads)
+                    *workspace.get_pull_dedup_staging_counter_ptr(i) = 0;
+            }
+            const uint32_t num_dedup_entries = kNumRanks * kNumMaxTokensPerRank;
+            const auto dedup_map_base = workspace.get_pull_dedup_map_ptr(0, 0);
+            const auto dedup_ready_base = workspace.get_pull_dedup_staging_ready_ptr(0, 0);
+            for (uint32_t i = sm_idx * kNumDispatchThreads + thread_idx; i < num_dedup_entries;
+                 i += kNumSMs * kNumDispatchThreads) {
+                dedup_map_base[i] = 0;
+                dedup_ready_base[i] = 0;
             }
         }
 
