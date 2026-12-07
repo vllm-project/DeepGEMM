@@ -37,8 +37,9 @@ Allowed hunks:
    receives the tokens of every rank, so with uneven token counts (data-parallel attention, a light or empty rank)
    callers pass one value on all ranks, such as the mean tokens per rank. Files: `apis/mega_moe_inference.hpp` (with
    the stable-ABI `int?` registration through `to_optional_int`), both `impls/sm100_*_mega_moe_inference.hpp`,
-   `mega_moe/inference.py`, and `--block-m-hint` in `tests/test_mega_moe_inference.py`. The same patch is proposed
-   upstream; drop this hunk once upstream has it.
+   `mega_moe/inference.py`, and `--block-m-hint` in `tests/test_mega_moe_inference.py` (it also checks that a launch
+   keyed on the rank's own tokens is bit-identical). The same patch is proposed upstream; drop this hunk once upstream
+   has it.
 
 Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 
@@ -138,7 +139,10 @@ done
 `tests/test_mega_moe_ext.py` and `tests/test_nvfp4_mega_moe.py` pass the mean tokens per rank as
 `num_tokens_for_block_m` by default (`--block-m-hint 0` turns it off) and check that a launch keyed on the rank's own
 tokens gives a bit-identical output. With an empty rank, `--check-block-m-hint` requires the hint to change some rank's
-BLOCK_M and replays the hinted launch in a CUDA graph:
+BLOCK_M and replays the hinted launch in a CUDA graph. Only FP8/MXFP8 shared input SFs make a kernel that ignores the
+hint fail the test; elsewhere, run with `DG_PRINT_CONFIGS=1` and check that every rank prints a config line with
+`num_tokens=` the mean (64 below; 768 and 3072 for the NVFP4 shapes, where 3072 also flips the empty rank's launch from
+`decode_shaped=1` to `decode_shaped=0`):
 
 ```bash
 hint=(--num-processes 2 --num-experts 16 --num-topk 4 --hidden 512 --intermediate-hidden 256 \
@@ -148,5 +152,8 @@ hint=(--num-processes 2 --num-experts 16 --num-topk 4 --hidden 512 --intermediat
 "${run[@]}" "${hint[@]}" --mma-type bf16xbf16
 uv run --no-project .venv/bin/python tests/test_nvfp4_mega_moe.py --num-processes 4 --num-max-tokens-per-rank 1024 \
     --num-tokens 1024 --empty-rank 0 --check-block-m-hint --hidden 6144 --intermediate-hidden 3072 \
+    --num-experts 128 --num-topk 4 --num-shared-experts 1
+uv run --no-project .venv/bin/python tests/test_nvfp4_mega_moe.py --num-processes 4 --num-max-tokens-per-rank 4096 \
+    --num-tokens 4096 --empty-rank 0 --check-block-m-hint --hidden 6144 --intermediate-hidden 3072 \
     --num-experts 128 --num-topk 4 --num-shared-experts 1
 ```

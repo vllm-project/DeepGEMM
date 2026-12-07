@@ -261,7 +261,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         num_ranks, num_experts, buffer.num_max_tokens_per_rank, n, num_topk, args.mma_type)
     block_m = get_block_m(num_tokens if num_tokens_for_block_m is None else num_tokens_for_block_m)
     # SM100 also launches keyed on this rank's tokens (FP8 shared input SFs laid out by that BLOCK_M): the output must
-    # not change. A kernel ignoring the hint would read the hinted SF layout with another BLOCK_M and fail the reference
+    # not change. With FP8 shared experts, a kernel ignoring the hint would read the hinted SF layout with another
+    # BLOCK_M and fail the reference; other paths need `DG_PRINT_CONFIGS=1` to show the config follows the hint
     check_local_block_m = arch_major == 10 and num_tokens_for_block_m is not None
     local_block_m = get_block_m(num_tokens) if check_local_block_m else block_m
     num_block_m_changes = torch.tensor([int(local_block_m != block_m)], device='cuda')

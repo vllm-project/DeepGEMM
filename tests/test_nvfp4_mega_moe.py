@@ -160,8 +160,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             mma_type='fp4xfp4')
 
     # With `--block-m-hint`, ranks choose one BLOCK_M from the mean tokens per rank. A launch keyed on this rank's tokens
-    # (MXFP8 shared input SFs laid out by that BLOCK_M) must give the same output; a kernel ignoring the hint would read
-    # the hinted SF layout with another BLOCK_M and fail the reference
+    # (MXFP8 shared input SFs laid out by that BLOCK_M) must give the same output. With MXFP8 shared experts, a kernel
+    # ignoring the hint would read the hinted SF layout with another BLOCK_M and fail the reference; other paths need
+    # `DG_PRINT_CONFIGS=1` to show the config follows the hint
     num_tokens_for_block_m = None
     if args.block_m_hint:
         num_total_tokens = torch.tensor([num_tokens], device='cuda')
