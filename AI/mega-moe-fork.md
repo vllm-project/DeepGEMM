@@ -38,8 +38,8 @@ Allowed hunks:
    callers pass one value on all ranks, such as the mean tokens per rank. Files: `apis/mega_moe_inference.hpp` (with
    the stable-ABI `int?` registration through `to_optional_int`), both `impls/sm100_*_mega_moe_inference.hpp`,
    `mega_moe/inference.py`, and `--block-m-hint` in `tests/test_mega_moe_inference.py` (it also checks that a launch
-   keyed on the rank's own tokens is bit-identical). The same patch is proposed upstream; drop this hunk once upstream
-   has it.
+   keyed on the rank's own tokens is bit-identical). Upstream deepseek-ai/DeepGEMM#541 adds the same argument;
+   drop this hunk once upstream has it.
 
 Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 
