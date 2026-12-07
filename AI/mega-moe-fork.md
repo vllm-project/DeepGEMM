@@ -1,7 +1,7 @@
 # Mega MoE: upstream files and fork files
 
 The fork (vllm-project/DeepGEMM) keeps every Mega MoE file that upstream (deepseek-ai/DeepGEMM) has equal to
-upstream, except for four kinds of hunks, and puts everything else in separate files. An upstream sync can then
+upstream, except for five kinds of hunks, and puts everything else in separate files. An upstream sync can then
 copy upstream's files and re-apply the allowed hunks.
 
 ## The exactness rule
@@ -31,6 +31,14 @@ Allowed hunks:
 4. One dispatch rule in `heuristics/mega_moe_inference.hpp`: an FP8 token of at most 8 KiB is pulled in one chunk, as
    before upstream's inference rework. Upstream's two chunks for 6-8 KiB tokens slow top-8 FP8 dispatch as ranks
    grow (hidden 7168, intermediate 2048: 1.16x at 16 ranks, 1.2x at 32).
+5. An optional `num_tokens_for_block_m` on `fp8_fp4_mega_moe_inference` and `bf16_mega_moe_inference`: the
+   count that picks the tiles (`get_mega_moe_inference_config`), asserted within `[0, num_max_tokens_per_rank]`,
+   while the kernel still runs `y.size(0)` rows. Without it, the tiles follow `y.size(0)` as upstream's do. A rank
+   receives the tokens of every rank, so with uneven token counts (data-parallel attention, a light or empty rank)
+   callers pass one value on all ranks, such as the mean tokens per rank. Files: `apis/mega_moe_inference.hpp` (with
+   the stable-ABI `int?` registration through `to_optional_int`), both `impls/sm100_*_mega_moe_inference.hpp`,
+   `mega_moe/inference.py`, and `--block-m-hint` in `tests/test_mega_moe_inference.py`. The same patch is proposed
+   upstream; drop this hunk once upstream has it.
 
 Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 
@@ -56,7 +64,8 @@ Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 ## Names and dispatch
 
 - `*_inference` names (`get_symm_buffer_for_mega_moe_inference`, `fp8_fp4_mega_moe_inference`,
-  `bf16_mega_moe_inference`, ...) are upstream's API plus `activation_alpha` / `activation_beta`. SM100 only.
+  `bf16_mega_moe_inference`, ...) are upstream's API plus `activation_alpha` / `activation_beta` (and
+  `num_tokens_for_block_m`, hunk 5). SM100 only.
 - The legacy names (`SymmBuffer`, `get_symm_buffer_for_mega_moe`, `get_block_m_for_mega_moe`,
   `transform_weights_for_mega_moe`, `fp8_fp4_mega_moe`, `bf16_mega_moe`, `fp4_fp4_mega_moe`, and `_C`'s
   `get_symm_buffer_size_for_mega_moe` / `get_token_alignment_for_mega_moe`) keep the signatures vLLM calls, and pick:
@@ -68,13 +77,17 @@ Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
   - SM100 FP8/FP4 with `relu2` or per-expert output RMSNorm: the fork FP8/FP4 kernel;
   - otherwise (FP8 on SM100) upstream's kernels.
 - `nvfp4_mega_moe` / `NVFP4SymmBuffer` / `get_block_m_for_nvfp4_mega_moe` are fork-only names.
+- Every launch name (`fp8_fp4_mega_moe`, `bf16_mega_moe`, `fp4_fp4_mega_moe`, `nvfp4_mega_moe` and the `*_inference`
+  names) takes `num_tokens_for_block_m` on SM90 and on every SM100 kernel. It keys the whole kernel config (BLOCK_M
+  and, on the NVFP4 kernel, the launch variants); the kernel still runs this rank's rows. A caller that passes it lays
+  out the shared expert's input SFs with the `get_block_m_*` of the same value.
 
 Every SM100 buffer starts with `layout::inference::Workspace`, whose signals are zero again when a kernel exits, so
 buffers of different kernels can alias one allocation (`base=`) when they run one after another.
 
 ## Resyncing with upstream
 
-1. Copy upstream's versions of the files under "The exactness rule" and re-apply the four kinds of hunks.
+1. Copy upstream's versions of the files under "The exactness rule" and re-apply the five kinds of hunks.
 2. Port upstream's kernel changes to the fork kernels where they apply: `sm100_bf16_mega_moe_ext` follows upstream's
    BF16 kernel, `sm100_fp8_fp4_mega_moe_ext` follows upstream's FP8/FP4 kernel,
    `sm100_nvfp4_mega_moe` follows its protocol, and `DecodeShapedMegaMoEScheduler`
@@ -120,4 +133,20 @@ done
 "${run[@]}" --num-processes 8 --num-experts 256 --num-topk 8 --hidden 8192 \
     --intermediate-hidden 1024 --num-max-tokens-per-rank 256 --num-tokens 37 \
     --mma-type fp8xfp4 --activation relu2 --shared-dtype bf16 --post-expert-norm 1 --weight-layout trtllm
+```
+
+`tests/test_mega_moe_ext.py` and `tests/test_nvfp4_mega_moe.py` pass the mean tokens per rank as
+`num_tokens_for_block_m` by default (`--block-m-hint 0` turns it off) and check that a launch keyed on the rank's own
+tokens gives a bit-identical output. With an empty rank, `--check-block-m-hint` requires the hint to change some rank's
+BLOCK_M and replays the hinted launch in a CUDA graph:
+
+```bash
+hint=(--num-processes 2 --num-experts 16 --num-topk 4 --hidden 512 --intermediate-hidden 256 \
+      --num-max-tokens-per-rank 128 --num-tokens 128 --empty-rank 0 --check-block-m-hint)
+"${run[@]}" "${hint[@]}" --mma-type fp8xfp4
+"${run[@]}" "${hint[@]}" --mma-type fp8xfp4 --activation relu2 --shared-dtype fp8 --post-expert-norm 1
+"${run[@]}" "${hint[@]}" --mma-type bf16xbf16
+uv run --no-project .venv/bin/python tests/test_nvfp4_mega_moe.py --num-processes 4 --num-max-tokens-per-rank 1024 \
+    --num-tokens 1024 --empty-rank 0 --check-block-m-hint --hidden 6144 --intermediate-hidden 3072 \
+    --num-experts 128 --num-topk 4 --num-shared-experts 1
 ```

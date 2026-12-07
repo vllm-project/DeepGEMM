@@ -29,7 +29,7 @@ static void sm100_bf16_mega_moe_ext(
     const int& rank_idx, const int& num_max_tokens_per_rank,
     const int& num_experts_per_rank,
     const int& num_shared_experts,
-    const int& num_tokens, const int& num_topk,
+    const int& num_tokens, const int& num_tokens_for_block_m, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const float& activation_clamp,
     const bool& clamp_after_silu,
@@ -43,10 +43,10 @@ static void sm100_bf16_mega_moe_ext(
     const auto num_ring_tokens = static_cast<int>(l1_acts.size(0));
     const auto shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
 
-    // Heuristics
+    // Heuristics: the tiles follow `num_tokens_for_block_m`, the kernel runs `num_tokens` rows
     const auto config = get_mega_moe_inference_config(
         num_ranks, num_experts, num_experts_per_rank,
-        num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
+        num_max_tokens_per_rank, num_tokens_for_block_m, num_topk, hidden, intermediate_hidden,
         num_ring_tokens, 0, MmaKind::BF16);
     if constexpr (use_trtllm_weights) {
         DG_HOST_ASSERT(num_shared_experts == 0);

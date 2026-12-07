@@ -16,7 +16,7 @@ import torch.distributed as dist
 from typing import Tuple
 
 import deep_gemm
-from deep_gemm.utils import align, cast_back_from_fp8, per_token_cast_to_fp8
+from deep_gemm.utils import align, cast_back_from_fp8, ceil_div, per_token_cast_to_fp8
 from deep_gemm.utils.nvfp4 import cast_back_from_nvfp4, per_token_cast_to_nvfp4
 from deep_gemm.utils.dist import dist_print, init_dist, uneven_all_gather
 
@@ -119,6 +119,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     num_max_tokens_per_rank = args.num_max_tokens_per_rank
     num_tokens = max(0, args.num_max_tokens_per_rank - random.randint(0, args.num_max_removed_tokens)) \
         if args.num_tokens == 0 else args.num_tokens
+    if rank_idx == args.empty_rank:
+        num_tokens = 0
     num_shared_experts = args.num_shared_experts
     num_experts, num_topk = args.num_experts, args.num_topk
     num_experts_per_rank = num_experts // num_ranks
@@ -149,8 +151,6 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             hidden, intermediate_hidden,
             num_shared_experts=num_shared_experts,
             shared_dtype=torch.float8_e4m3fn if is_mxfp8_shared else torch.bfloat16)
-        block_m = deep_gemm.get_block_m_for_nvfp4_mega_moe(
-            num_ranks, num_experts, buffer.num_max_tokens_per_rank, num_tokens, num_topk)
     else:
         buffer = deep_gemm.get_symm_buffer_for_mega_moe(
             group, num_experts,
@@ -158,6 +158,25 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             hidden, intermediate_hidden,
             num_shared_experts=num_shared_experts,
             mma_type='fp4xfp4')
+
+    # With `--block-m-hint`, ranks choose one BLOCK_M from the mean tokens per rank. A launch keyed on this rank's tokens
+    # (MXFP8 shared input SFs laid out by that BLOCK_M) must give the same output; a kernel ignoring the hint would read
+    # the hinted SF layout with another BLOCK_M and fail the reference
+    num_tokens_for_block_m = None
+    if args.block_m_hint:
+        num_total_tokens = torch.tensor([num_tokens], device='cuda')
+        dist.all_reduce(num_total_tokens, group=group)
+        num_tokens_for_block_m = ceil_div(num_total_tokens.item(), num_ranks)
+    get_block_m = (lambda n: deep_gemm.get_block_m_for_nvfp4_mega_moe(
+        num_ranks, num_experts, buffer.num_max_tokens_per_rank, n, num_topk)) if is_nvfp4 else \
+        (lambda n: deep_gemm.get_block_m_for_mega_moe(
+            num_ranks, num_experts, buffer.num_max_tokens_per_rank, n, num_topk, 'fp4xfp4'))
+    local_block_m = get_block_m(num_tokens)
+    block_m = local_block_m if num_tokens_for_block_m is None else get_block_m(num_tokens_for_block_m)
+    num_block_m_changes = torch.tensor([int(local_block_m != block_m)], device='cuda')
+    dist.all_reduce(num_block_m_changes, group=group)
+    assert not args.check_block_m_hint or num_block_m_changes.item() > 0, \
+        '`--check-block-m-hint` needs shapes where the hint changes some rank\'s BLOCK_M'
 
     # Cast weights into packed E2M1 with per-16 E4M3 scales packed 4 per word: `((values, MN-major scales), dequantized)`
     def _cast_weights_to_nvfp4(bf16_weights: torch.Tensor) -> Tuple[Tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
@@ -178,6 +197,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         global trtllm_l1_weights, trtllm_l2_weights, l1_alphas, l2_alphas, l2_input_scales, l2_activation_scale
         global ref_shared_weights, transformed_shared_l1_weights, transformed_shared_l2_weights
         global cumulative_local_expert_recv_stats_fused, initial_cumulative_local_expert_recv_stats_fused
+        global local_shared_l1_x_sf
         x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
         # Weights scaled to unit-variance outputs
         l1_weights, ref_l1_weights = _cast_weights_to_nvfp4(torch.randn(
@@ -230,6 +250,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             if is_mxfp8_shared:
                 (shared_x, shared_x_sf), ref_shared_x = _cast_to_mxfp8(x)
                 shared_l1_x_sf = _to_shared_mega_moe_inference_sf_layout(shared_x_sf, block_m, buffer.shared_l1_acts_sf.shape[0])
+                local_shared_l1_x_sf = shared_l1_x_sf if local_block_m == block_m else \
+                    _to_shared_mega_moe_inference_sf_layout(shared_x_sf, local_block_m, buffer.shared_l1_acts_sf.shape[0])
                 shared_weights = [_cast_to_mxfp8(w) for w in shared_weights]
                 ref_shared_weights = [dq for _, dq in shared_weights]
                 shared_weights = [(w, _to_mn_major_sf(w_sf)) for (w, w_sf), _ in shared_weights]
@@ -244,7 +266,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # Run fused mega MoE
     # NOTES: copy x into buffer before each call because debug mode zeros the entire buffer
-    def copy_inputs_to_buffer():
+    def copy_inputs_to_buffer(with_block_m_hint: bool):
         buffer.x[:num_tokens].copy_(x_q[0].view(buffer.x.dtype))
         buffer.x_sf[:num_tokens].copy_(x_q[1])
         if x_scales is not None:
@@ -252,13 +274,13 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         if is_nvfp4 and num_shared_experts > 0:
             buffer.shared_l1_acts[:num_tokens].copy_(shared_x)
             if is_mxfp8_shared:
-                buffer.shared_l1_acts_sf.copy_(shared_l1_x_sf)
+                buffer.shared_l1_acts_sf.copy_(shared_l1_x_sf if with_block_m_hint else local_shared_l1_x_sf)
         buffer.topk_idx[:num_tokens].copy_(topk_idx)
         buffer.topk_weights[:num_tokens].copy_(topk_weights)
 
-    def run_fused(weight_layout: str = args.weight_layout):
+    def run_fused(weight_layout: str = args.weight_layout, with_block_m_hint: bool = True):
         cumulative_local_expert_recv_stats_fused.copy_(initial_cumulative_local_expert_recv_stats_fused)
-        copy_inputs_to_buffer()
+        copy_inputs_to_buffer(with_block_m_hint)
 
         y = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
         is_trtllm = weight_layout == 'trtllm'
@@ -273,6 +295,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             activation=args.activation,
             activation_clamp=args.activation_clamp,
             fast_math=bool(args.fast_math))
+        if num_tokens_for_block_m is not None and with_block_m_hint:
+            kernel_kwargs.update(num_tokens_for_block_m=num_tokens_for_block_m)
         if is_nvfp4:
             # The caller folds the L2 activation scale into the L2 alphas
             kernel_kwargs.update(
@@ -330,6 +354,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                f'per-token input scales: {bool(args.x_scales)}', once_in_node=True)
     dist_print(f' > Post-expert norm: {bool(args.post_expert_norm)}, weight layout: {args.weight_layout}', once_in_node=True)
     dist_print(f' > Tokens: {num_tokens}/{num_max_tokens_per_rank}', once_in_node=True)
+    if num_tokens_for_block_m is not None:
+        dist_print(f' > BLOCK_M: {block_m} for the mean of {num_tokens_for_block_m} tokens per rank '
+                   f'({num_block_m_changes.item()} rank(s) differ from their own count)', once_in_node=True)
     dist_print(f' > Hidden: {hidden}', once_in_node=True)
     dist_print(f' > Intermediate: {intermediate_hidden}', once_in_node=True)
     dist_print(f' > Shared experts: {num_shared_experts} ({"MXFP8" if is_mxfp8_shared else "BF16"})', once_in_node=True)
@@ -346,6 +373,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         assert torch.equal(run_fused()[0], fused_y), 'Relaunch is not bit-identical'
         if use_trtllm_weights:
             assert torch.equal(run_fused('native')[0], fused_y), 'TRT-LLM weights differ from native weights'
+        if num_tokens_for_block_m is not None:
+            assert torch.equal(run_fused(with_block_m_hint=False)[0], fused_y), 'The BLOCK_M hint changes the output'
         ref_y, num_recv_tokens_per_expert = run_reference()
         assert torch.equal(fused_stats, initial_cumulative_local_expert_recv_stats_fused + num_recv_tokens_per_expert)
         assert torch.isfinite(fused_y).all()
@@ -357,6 +386,24 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         assert error < 5e-3 and max_row_error < 2e-2, f'relative L2 error={error}, max row error={max_row_error}'
         if (i + 1) % 100 == 0 or i == num_correctness_tests - 1:
             dist_print(f' > Correctness test #{i + 1}/{num_correctness_tests} passed', once_in_node=True)
+    if args.check_block_m_hint:
+        # The hinted launch under CUDA graph replay, while the same token changes destination rank
+        original = topk_idx.clone()
+        shift = num_experts_per_rank if num_ranks > 1 else 1
+        rotated = torch.where(original >= 0, (original + shift) % num_experts, original)
+        inputs = (original, rotated)
+        eager = []
+        for routes in inputs:
+            topk_idx.copy_(routes)
+            eager.append(run_fused()[0].clone())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual, _ = run_fused()
+        for i in range(4):
+            topk_idx.copy_(inputs[i % 2])
+            graph.replay()
+            assert torch.equal(actual, eager[i % 2]), f'CUDA graph replay {i} differs from eager'
+        dist_print('CUDA graph replay with changing expert IDs passed', once_in_node=True)
     dist_print(once_in_node=True)
 
     # Exit
@@ -375,6 +422,12 @@ if __name__ == '__main__':
     parser.add_argument('--num-max-tokens-per-rank', type=int, default=8192, help='Number of maximum tokens per rank')
     parser.add_argument('--num-tokens', type=int, default=0, help='Number of tokens per rank (follow max minus removed if 0)')
     parser.add_argument('--num-max-removed-tokens', type=int, default=0, help='Maximum number of tokens to remove')
+    parser.add_argument('--empty-rank', type=int, default=-1, help='Give this rank no tokens')
+    parser.add_argument('--block-m-hint', type=int, default=1, choices=(0, 1),
+                        help='Pass the mean tokens per rank as `num_tokens_for_block_m` and compare against a launch '
+                             'without it (0 or 1, default: 1)')
+    parser.add_argument('--check-block-m-hint', action='store_true',
+                        help='Require the hint to change some rank\'s BLOCK_M, and replay the hinted launch in a CUDA graph')
     parser.add_argument('--hidden', type=int, default=6144, help='Hidden size')
     parser.add_argument('--intermediate-hidden', type=int, default=2048, help='Intermediate hidden size')
     parser.add_argument('--num-shared-experts', type=int, default=0, help='Number of shared experts (use 0 to disable)')

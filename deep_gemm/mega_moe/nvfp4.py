@@ -83,7 +83,8 @@ def nvfp4_mega_moe(y: torch.Tensor,
                   l2_alpha: Optional[torch.Tensor] = None,
                   l2_activation_scale: float = 1.0,
                   use_x_scales: bool = False,
-                  activation: str = 'swiglu'):
+                  activation: str = 'swiglu',
+                  num_tokens_for_block_m: Optional[int] = None):
     """Fused NVFP4 routed experts and MXFP8 or BF16 shared experts (SM100/SM103).
 
     Routed inputs/weights are packed E2M1 with one E4M3 scale per 16 values;
@@ -108,6 +109,11 @@ def nvfp4_mega_moe(y: torch.Tensor,
     With ``use_x_scales``, ``sym_buffer.x_scales`` holds one FP32 dequantization
     scale per routed input token; it multiplies that token's L1 accumulator
     together with ``l1_alpha``, before BF16 rounding and the activation.
+    ``num_tokens_for_block_m`` (default: this rank's tokens) picks BLOCK_M
+    and the launch variants. A rank receives the tokens of every rank, so
+    with uneven token counts pass one value on all ranks, e.g. the mean
+    tokens per rank, and lay out MXFP8 shared input SFs with
+    ``get_block_m_for_nvfp4_mega_moe`` of that value.
     """
     assert activation in ('swiglu', 'swiglustep'), f'Unsupported activation: {activation}'
     if activation == 'swiglustep':
@@ -136,7 +142,8 @@ def nvfp4_mega_moe(y: torch.Tensor,
         sym_buffer.num_experts, sym_buffer.num_topk,
         activation_clamp, fast_math,
         activation_alpha, activation_beta,
-        l1_alpha, l2_alpha, l2_activation_scale, use_x_scales, activation
+        l1_alpha, l2_alpha, l2_activation_scale, use_x_scales, activation,
+        num_tokens_for_block_m
     )
 
 
@@ -211,7 +218,8 @@ def fp4_fp4_mega_moe(y: torch.Tensor,
                      a2_scales: Optional[torch.Tensor] = None,
                      post_expert_norm_gamma: Optional[torch.Tensor] = None,
                      post_expert_norm_eps: float = 0.0,
-                     weight_layout: str = "native"):
+                     weight_layout: str = "native",
+                     num_tokens_for_block_m: Optional[int] = None):
     """Run NVFP4 MegaMoE with native or explicitly prepared TRT-LLM weights (``mega_moe/trtllm.py``).
 
     The same kernel as ``nvfp4_mega_moe``, with per-expert gate/up L1 alphas, per-expert L2 input scales folded
@@ -225,6 +233,7 @@ def fp4_fp4_mega_moe(y: torch.Tensor,
     per-expert RMSNorm before the routing-weighted reduction. The gain must be
     gain-centered by the caller. Tensor metadata cannot verify packed contents
     or gate/up ordering. Native layout retains optional post-expert norm.
+    ``num_tokens_for_block_m``: as in ``nvfp4_mega_moe``.
     """
     validate_weight_layout(weight_layout)
     assert isinstance(sym_buffer, FP4SymmBuffer), 'FP4 x FP4 requires the buffer of `SymmBuffer(mma_type="fp4xfp4")`'
@@ -267,5 +276,6 @@ def fp4_fp4_mega_moe(y: torch.Tensor,
         fast_math,
         l1_alphas, l2_alphas, a2_scales,
         post_expert_norm_gamma, post_expert_norm_eps,
-        weight_layout
+        weight_layout,
+        num_tokens_for_block_m
     )

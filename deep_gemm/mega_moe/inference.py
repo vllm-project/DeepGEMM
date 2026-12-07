@@ -155,7 +155,8 @@ def fp8_fp4_mega_moe_inference(
     rms_weights: Optional[torch.Tensor] = None,
     rms_eps: Optional[float] = None,
     activation_alpha: float = 1.0,
-    activation_beta: float = 0.0
+    activation_beta: float = 0.0,
+    num_tokens_for_block_m: Optional[int] = None
 ) -> None:
     """Run fused Mega MoE inference with optional RMSNorm.
 
@@ -165,6 +166,12 @@ def fp8_fp4_mega_moe_inference(
     combine accumulator directly (both compute RMSNorm in FP32). Without
     RMSNorm, ``rms_eps`` is ignored and FP32 ``y`` writes the FP32 combine
     accumulator directly.
+
+    ``num_tokens_for_block_m`` (default: this rank's tokens) picks the tiles.
+    A rank receives the tokens of every rank, so with uneven token counts
+    (e.g. data-parallel attention) pass one value on all ranks, such as the
+    mean tokens per rank, and lay out the shared expert's input SF with
+    ``get_block_m_for_mega_moe_inference`` of that value.
 
     ``activation`` is ``swiglu`` (``gate * sigmoid(alpha * gate) * (up + beta)``), ``swiglustep``
     (SwiGLU with the clamp applied after SiLU, no shared experts) or ``situ``.
@@ -182,7 +189,8 @@ def fp8_fp4_mega_moe_inference(
         recipe,
         activation, activation_clamp,
         fast_math, rms_weights, rms_eps,
-        activation_alpha, activation_beta
+        activation_alpha, activation_beta,
+        num_tokens_for_block_m
     )
 
 
@@ -198,8 +206,10 @@ def bf16_mega_moe_inference(
     activation_clamp: Optional[float] = None,
     fast_math: bool = True,
     activation_alpha: float = 1.0,
-    activation_beta: float = 0.0
+    activation_beta: float = 0.0,
+    num_tokens_for_block_m: Optional[int] = None
 ) -> None:
+    """``num_tokens_for_block_m``: see ``fp8_fp4_mega_moe_inference``."""
     assert activation in ('swiglu', 'swiglustep'), \
         f'BF16 Mega MoE supports `swiglu` or `swiglustep`, got `{activation}`'
     _C.bf16_mega_moe_inference(
@@ -217,5 +227,6 @@ def bf16_mega_moe_inference(
         sym_buffer.num_topk,
         activation, activation_clamp,
         fast_math,
-        activation_alpha, activation_beta
+        activation_alpha, activation_beta,
+        num_tokens_for_block_m
     )

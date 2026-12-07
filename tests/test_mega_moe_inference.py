@@ -146,6 +146,13 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     fp32_output = output_dtype == torch.float32
     assert not (fp32_output and is_bf16xbf16), 'FP32 output requires FP8/FP4 Mega MoE'
 
+    # Optionally, all ranks pick the tiles from the mean tokens per rank
+    num_tokens_for_block_m = None
+    if args.block_m_hint:
+        num_total_tokens = torch.tensor([num_tokens], device='cuda')
+        dist.all_reduce(num_total_tokens, group=group)
+        num_tokens_for_block_m = (num_total_tokens.item() + num_ranks - 1) // num_ranks
+
     # Allocate symmetric memory
     buffer = deep_gemm.get_symm_buffer_for_mega_moe_inference(
         group, num_experts,
@@ -212,7 +219,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             # FP8 path: cast inputs and weights with per-32 UE8M0 SF
             assert hidden % 128 == 0 and intermediate_hidden % 128 == 0 and shared_intermediate_hidden % 128 == 0
             block_m = deep_gemm.get_block_m_for_mega_moe_inference(
-                num_ranks, num_experts, buffer.num_max_tokens_per_rank, num_tokens, num_topk, args.mma_type)
+                num_ranks, num_experts, buffer.num_max_tokens_per_rank,
+                num_tokens if num_tokens_for_block_m is None else num_tokens_for_block_m, num_topk, args.mma_type)
             x_fp8, x_sf, x_sf_tma = _cast_fp8_for_mega_moe_inference(x)
             x = (x_fp8, x_sf)
             shared_x = (x_fp8, x_sf_tma)
@@ -267,6 +275,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             y=y, l1_weights=transformed_l1_weights, l2_weights=transformed_l2_weights,
             sym_buffer=buffer,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats_fused,
+            num_tokens_for_block_m=num_tokens_for_block_m,
             activation=args.activation,
             activation_clamp=args.activation_clamp,
             activation_alpha=args.activation_alpha,
@@ -516,6 +525,8 @@ if __name__ == '__main__':
     parser.add_argument('--num-max-tokens-per-rank', type=int, default=8192, help='Number of maximum tokens per rank')
     parser.add_argument('--num-tokens', type=int, default=0, help='Number of tokens per rank (follow max minus removed if 0)')
     parser.add_argument('--num-max-removed-tokens', type=int, default=0, help='Maximum number of tokens to remove')
+    parser.add_argument('--block-m-hint', type=int, default=0, choices=(0, 1),
+                        help='Pick the tiles from the mean tokens per rank (`num_tokens_for_block_m`, 0 or 1, default: 0)')
     parser.add_argument('--hidden', type=int, default=7168, help='Hidden size')
     parser.add_argument('--intermediate-hidden', type=int, default=3072, help='Intermediate hidden size')
     parser.add_argument('--num-shared-experts', type=int, default=1, help='Number of shared experts (use 0 to disable)')

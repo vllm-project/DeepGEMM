@@ -37,7 +37,7 @@ static void sm100_nvfp4_mega_moe(
     const int& rank_idx, const int& num_max_tokens_per_rank,
     const int& num_experts_per_rank,
     const int& num_shared_experts,
-    const int& num_tokens, const int& num_topk,
+    const int& num_tokens, const int& num_tokens_for_block_m, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const float& activation_clamp,
     const bool& clamp_after_silu,
@@ -61,10 +61,10 @@ static void sm100_nvfp4_mega_moe(
     // pipeline's byte footprint and stage count identical to MXFP8 shared tasks.
     const bool shared_full_k = deep_jit::get_env<int>("DG_NVFP4_MOE_SHARED_FULL_K") != 0;
 
-    // Heuristics
+    // Heuristics: the tiles and launch variants follow `num_tokens_for_block_m`, the kernel runs `num_tokens` rows
     const auto config = get_nvfp4_mega_moe_config(
         num_ranks, num_experts, num_experts_per_rank,
-        num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
+        num_max_tokens_per_rank, num_tokens_for_block_m, num_topk, hidden, intermediate_hidden,
         num_ring_tokens, num_sf_ring_tokens,
         shared_bf16 and shared_full_k, is_fp4_fp4_api);
     const int shared_block_k = config.block_k / (shared_bf16 and not shared_full_k ? 2 : 1);

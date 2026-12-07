@@ -237,12 +237,13 @@ def fp8_fp4_mega_moe(
     ``activation`` is ``swiglu`` (``gate * sigmoid(alpha * gate) * (up + beta)``), ``swiglustep``
     (SwiGLU with the clamp applied after SiLU, no shared experts) or ``situ`` (SM100 only).
     The recipe defaults to ``(1, 1, 128)`` on SM90 and ``(1, 1, 32)`` elsewhere. RMSNorm and FP32 ``y`` are SM100-only.
-    SM90: ``num_tokens_for_block_m`` (default: this rank's tokens) picks BLOCK_M; pass one value on all ranks.
+    ``num_tokens_for_block_m`` (default: this rank's tokens) picks BLOCK_M. A rank receives the tokens of every rank, so
+    with uneven token counts pass one value on all ranks, e.g. the mean tokens per rank, and lay out the FP8 shared
+    expert's input SF with ``get_block_m_for_mega_moe`` of that value.
     """
     validate_weight_layout(weight_layout)
     if getattr(sym_buffer, 'is_fp8_fp4_ext', False):
         assert activation == sym_buffer.activation, 'The launch and buffer must use the same activation'
-        assert num_tokens_for_block_m is None, '`num_tokens_for_block_m` is SM90-only'
         assert post_expert_norm_scales is None or sym_buffer.with_post_expert_norm, \
             'Allocate the buffer with `with_post_expert_norm=True`'
         assert (shared_l1_weights is None) == (shared_l2_weights is None) == (sym_buffer.num_shared_experts == 0), \
@@ -257,17 +258,16 @@ def fp8_fp4_mega_moe(
             sym_buffer.buffer, sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(), sym_buffer.num_max_tokens_per_rank,
             sym_buffer.num_experts, sym_buffer.num_topk, recipe or (1, 1, 32), activation, activation_clamp,
             fast_math, activation_alpha, activation_beta, rms_weights, rms_eps, post_expert_norm_scales,
-            post_expert_norm_eps, x_bf16, weight_layout)
+            post_expert_norm_eps, x_bf16, weight_layout, num_tokens_for_block_m)
     assert post_expert_norm_scales is None and x_bf16 is None, 'Use an FP8/FP4 Mega MoE extension buffer'
     assert weight_layout == 'native', 'TRT-LLM weights need an FP8/FP4 Mega MoE extension buffer'
     _validate_activation(activation)
     if not _is_sm90(y.device):
-        assert num_tokens_for_block_m is None, '`num_tokens_for_block_m` is SM90-only'
         return fp8_fp4_mega_moe_inference(
             y, l1_weights, l2_weights, sym_buffer,
             shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats,
             recipe or (1, 1, 32), activation, activation_clamp, fast_math, rms_weights, rms_eps,
-            activation_alpha, activation_beta)
+            activation_alpha, activation_beta, num_tokens_for_block_m)
     assert rms_weights is None, 'RMSNorm is SM100-only'
     assert getattr(sym_buffer, 'is_sm90_layout', False), \
         'SM90 needs the buffer of `SymmBuffer` / `get_symm_buffer_for_mega_moe`, the `_inference` buffers have the SM100 layout'
@@ -303,7 +303,8 @@ def bf16_mega_moe(
     activation_beta: float = 0.0,
     post_expert_norm_gamma: Optional[torch.Tensor] = None,
     post_expert_norm_eps: float = 0.0,
-    weight_layout: str = "native"
+    weight_layout: str = "native",
+    num_tokens_for_block_m: Optional[int] = None
 ) -> None:
     """The fork BF16 kernel: upstream's BF16 kernel with barrier-free dispatch, the post-expert norm and TRT-LLM weights.
 
@@ -311,6 +312,7 @@ def bf16_mega_moe(
     ``post_expert_norm_gamma`` (FP32, ``hidden``) RMS-normalizes every routed expert's output before the top-k
     weighted reduction; it is applied before the RMS, so a zero-centered gain must already have its center added.
     The buffer must come from ``SymmBuffer(mma_type='bf16xbf16')``, which has room for the norm partials.
+    ``num_tokens_for_block_m`` (default: this rank's tokens) picks BLOCK_M; pass one value on all ranks.
     """
     assert activation in ('swiglu', 'swiglustep'), \
         f'BF16 Mega MoE supports `swiglu` or `swiglustep`, got `{activation}`'
@@ -332,5 +334,6 @@ def bf16_mega_moe(
         fast_math,
         activation_alpha, activation_beta,
         post_expert_norm_gamma, post_expert_norm_eps,
-        weight_layout
+        weight_layout,
+        num_tokens_for_block_m
     )

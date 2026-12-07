@@ -470,6 +470,7 @@ def fp8_fp4_mega_moe_inference(
     rms_eps=None,
     activation_alpha=1.0,
     activation_beta=0.0,
+    num_tokens_for_block_m=None,
 ):
     return _torch_ops.fp8_fp4_mega_moe_inference(
         y,
@@ -496,6 +497,7 @@ def fp8_fp4_mega_moe_inference(
         rms_eps,
         activation_alpha,
         activation_beta,
+        num_tokens_for_block_m,
     )
 
 
@@ -517,7 +519,7 @@ def fp8_fp4_mega_moe_ext(
     y, l1_weights, l2_weights, shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats,
     sym_buffer, sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank, num_experts, num_topk, recipe,
     activation, activation_clamp, fast_math, activation_alpha, activation_beta, rms_weights, rms_eps,
-    post_expert_norm_scales, post_expert_norm_eps, x_bf16, weight_layout='native',
+    post_expert_norm_scales, post_expert_norm_eps, x_bf16, weight_layout='native', num_tokens_for_block_m=None,
 ):
     def split_shared(weights):
         if isinstance(weights, tuple):
@@ -528,7 +530,8 @@ def fp8_fp4_mega_moe_ext(
         y, *l1_weights, *l2_weights, *split_shared(shared_l1_weights), *split_shared(shared_l2_weights),
         cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank,
         num_experts, num_topk, list(recipe), activation, activation_clamp, fast_math, activation_alpha,
-        activation_beta, rms_weights, rms_eps, post_expert_norm_scales, post_expert_norm_eps, x_bf16, weight_layout)
+        activation_beta, rms_weights, rms_eps, post_expert_norm_scales, post_expert_norm_eps, x_bf16, weight_layout,
+        num_tokens_for_block_m)
 
 
 # Fork: the SM90 kernel on its frozen layout (see `AI/mega-moe-fork.md`)
@@ -643,6 +646,7 @@ def nvfp4_mega_moe(
     l2_activation_scale=1.0,
     use_x_scales=False,
     activation="swiglu",
+    num_tokens_for_block_m=None,
 ):
     return _torch_ops.nvfp4_mega_moe(
         y,
@@ -670,6 +674,7 @@ def nvfp4_mega_moe(
         l2_activation_scale,
         use_x_scales,
         activation,
+        num_tokens_for_block_m,
     )
 
 
@@ -694,14 +699,17 @@ def fp8_fp4_mega_moe(
     activation_beta=0.0,
     num_tokens_for_block_m=None,
 ):
-    """The pre-``_inference`` argument order: SwiGLU alpha/beta follow ``fast_math``; SM90 runs its own kernel."""
+    """The pre-``_inference`` argument order: SwiGLU alpha/beta follow ``fast_math``; SM90 runs its own kernel.
+
+    ``num_tokens_for_block_m`` (default: this rank's tokens) picks BLOCK_M; pass one value on all ranks.
+    """
     args = (y, l1_weights_tuple, l2_weights_tuple, shared_l1_weights_tuple_opt, shared_l2_weights_tuple_opt,
             cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
             num_max_tokens_per_rank, num_experts, num_topk, recipe, activation, activation_clamp_opt, fast_math)
     if _is_sm90():
         return sm90_fp8_fp4_mega_moe(*args, activation_alpha, activation_beta, num_tokens_for_block_m)
-    assert num_tokens_for_block_m is None, '`num_tokens_for_block_m` is SM90-only'
-    return fp8_fp4_mega_moe_inference(*args, activation_alpha=activation_alpha, activation_beta=activation_beta)
+    return fp8_fp4_mega_moe_inference(*args, activation_alpha=activation_alpha, activation_beta=activation_beta,
+                                      num_tokens_for_block_m=num_tokens_for_block_m)
 
 
 def bf16_mega_moe(
@@ -724,12 +732,14 @@ def bf16_mega_moe(
     activation_beta=0.0,
     post_expert_norm_gamma_opt=None,
     post_expert_norm_eps=0.0,
+    num_tokens_for_block_m=None,
 ):
     return bf16_mega_moe_ext(
         y, l1_weights, l2_weights, shared_l1_weights_opt, shared_l2_weights_opt,
         cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
         num_max_tokens_per_rank, num_experts, num_topk, activation, activation_clamp_opt, fast_math,
         activation_alpha, activation_beta, post_expert_norm_gamma_opt, post_expert_norm_eps, 'native',
+        num_tokens_for_block_m,
     )
 
 
@@ -754,6 +764,7 @@ def bf16_mega_moe_ext(
     post_expert_norm_gamma_opt=None,
     post_expert_norm_eps=0.0,
     weight_layout='native',
+    num_tokens_for_block_m=None,
 ):
     """Fork BF16 kernel (``sm100_bf16_mega_moe_ext``): the post-expert norm and TRT-LLM weights."""
     return _torch_ops.bf16_mega_moe_ext(
@@ -777,6 +788,7 @@ def bf16_mega_moe_ext(
         post_expert_norm_gamma_opt,
         post_expert_norm_eps,
         weight_layout,
+        num_tokens_for_block_m,
     )
 
 
@@ -800,12 +812,14 @@ def bf16_mega_moe_trtllm(
     activation_beta,
     post_expert_norm_gamma_opt=None,
     post_expert_norm_eps=0.0,
+    num_tokens_for_block_m=None,
 ):
     return bf16_mega_moe_ext(
         y, l1_weights, l2_weights, shared_l1_weights_opt, shared_l2_weights_opt,
         cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
         num_max_tokens_per_rank, num_experts, num_topk, activation, activation_clamp_opt, fast_math,
         activation_alpha, activation_beta, post_expert_norm_gamma_opt, post_expert_norm_eps, 'trtllm',
+        num_tokens_for_block_m,
     )
 
 
@@ -833,6 +847,7 @@ def fp4_fp4_mega_moe(
     post_expert_norm_gamma_opt,
     post_expert_norm_eps,
     weight_layout='native',
+    num_tokens_for_block_m=None,
 ):
     """FP4 x FP4 on the NVFP4 kernel (``sm100_nvfp4_mega_moe``)."""
     return _torch_ops.fp4_fp4_mega_moe(
@@ -861,6 +876,7 @@ def fp4_fp4_mega_moe(
         post_expert_norm_gamma_opt,
         post_expert_norm_eps,
         weight_layout,
+        num_tokens_for_block_m,
     )
 
 
@@ -887,13 +903,14 @@ def fp4_fp4_mega_moe_trtllm(
     a2_scales_opt,
     post_expert_norm_gamma_opt,
     post_expert_norm_eps,
+    num_tokens_for_block_m=None,
 ):
     return fp4_fp4_mega_moe(
         y, l1_weights_tuple, l2_weights_tuple, shared_l1_weights_opt, shared_l2_weights_opt,
         x_bf16_opt, cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
         num_max_tokens_per_rank, num_experts, num_topk, recipe, activation, activation_clamp_opt,
         fast_math, l1_alphas_opt, l2_alphas_opt, a2_scales_opt, post_expert_norm_gamma_opt,
-        post_expert_norm_eps, weight_layout='trtllm',
+        post_expert_norm_eps, weight_layout='trtllm', num_tokens_for_block_m=num_tokens_for_block_m,
     )
 
 
