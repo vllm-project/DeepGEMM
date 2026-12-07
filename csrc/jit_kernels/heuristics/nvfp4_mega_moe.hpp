@@ -9,8 +9,9 @@
 #include <unordered_set>
 #include <utility>
 
-#include <deep_gemm/layout/mega_moe.cuh>
+#include <deep_gemm/layout/mega_moe_inference.cuh>
 #include <deep_gemm/common/types.cuh>
+#include <deep_gemm/scheduler/mega_moe/inference.cuh>
 #include <deep_jit/utils/env.hpp>
 
 #include "../../utils/exception.hpp"
@@ -71,7 +72,7 @@ struct NVFP4MegaMoEConfig {
 static std::tuple<int, int, int, int, int> get_block_config_for_nvfp4_mega_moe(
     const int& num_ranks, const int& num_experts,
     const int& num_max_tokens_per_rank, const int& num_topk,
-    const int& num_tokens) {
+    const int& num_tokens, const bool& is_fp4_fp4_api = false) {
     // Expected tokens per expert, plus a one-sigma routing margin for the tile choice
     const float num_expected_tokens = static_cast<float>(num_tokens) * num_ranks * num_topk / num_experts;
     const float num_covered_tokens = num_expected_tokens + std::sqrt(num_expected_tokens);
@@ -95,6 +96,13 @@ static std::tuple<int, int, int, int, int> get_block_config_for_nvfp4_mega_moe(
             block_m = num_blocks * 128 >= num_covered_tokens ? 128 : 192;
         }
     }
+    // `fp4_fp4_mega_moe` on B300, EP4 decode: a wider tile tolerates skewed routing without splitting a hot expert into
+    // additional weight-loading tasks (tuned for its kernel before the merge into this one)
+    if (is_fp4_fp4_api and num_ranks == 4 and num_experts == 256 and num_topk == 8 and
+        num_tokens >= 32 and num_tokens <= 64 and
+        jit->device.get_arch_major() == 10 and jit->device.get_arch_minor() == 3 and
+        runtime->get_num_sms() == 148)
+        block_m = 64;
     {
         const auto override_m = deep_jit::get_env<int>("DG_NVFP4_MOE_BLOCK_M");
         if (override_m > 0) {
@@ -115,7 +123,7 @@ static std::tuple<int, int, int, int, int> get_block_config_for_nvfp4_mega_moe(
 
     // Check whether our `block_m` lies in `kCandidateBlockM`
     DG_HOST_ASSERT(std::any_of(
-        layout::kCandidateBlockM, layout::kCandidateBlockM + layout::kNumCandidateBlockMs,
+        layout::inference::kCandidateBlockM, layout::inference::kCandidateBlockM + layout::inference::kNumCandidateBlockMs,
         [=](const auto& candidate) { return candidate == block_m; })
     );
 
@@ -134,11 +142,9 @@ static std::tuple<bool, bool, bool> get_launch_variants_for_nvfp4_mega_moe(
     const float num_covered_tokens = num_expected_tokens + std::sqrt(num_expected_tokens);
     bool decode_shaped = num_covered_tokens <= block_m;
 
-    // The compact count exchange maps one rank and one local expert to each lane of a warp. It only removes dispatch
-    // work (zero-count atomics, remote count sums, uncoalesced count loads), so it is used at every token count.
-    const int num_experts_per_rank = num_experts / num_ranks;
-    const bool fits_one_warp = num_ranks <= 32 and num_experts_per_rank <= 32;
-    bool compact_dispatch = fits_one_warp;
+    // The compact count exchange only lets the SMs that own input tokens issue the per-expert count atomics. It never
+    // adds dispatch work (once every SM owns tokens, it is the full exchange), so it is used at every token count.
+    bool compact_dispatch = true;
 
     // Batched scale-factor pulls shorten each token pull: they help small launches, and large launches whose L1 GEMM
     // per M block is short enough (`intermediate_hidden` up to 2048 measured on GB300) to keep the pulls on the
@@ -147,10 +153,8 @@ static std::tuple<bool, bool, bool> get_launch_variants_for_nvfp4_mega_moe(
 
     // Overrides for tuning: unset or negative values keep the heuristics
     const auto override_compact_dispatch = deep_jit::get_env<int>("DG_NVFP4_MOE_COMPACT_DISPATCH", -1);
-    if (override_compact_dispatch >= 0) {
-        DG_HOST_ASSERT(override_compact_dispatch == 0 or fits_one_warp);
+    if (override_compact_dispatch >= 0)
         compact_dispatch = override_compact_dispatch != 0;
-    }
     const auto override_batched_sf_pulls = deep_jit::get_env<int>("DG_NVFP4_MOE_BATCHED_SF_PULLS", -1);
     if (override_batched_sf_pulls >= 0)
         batched_sf_pulls = override_batched_sf_pulls != 0;
@@ -180,7 +184,7 @@ static std::pair<int, int> get_pipeline_config_for_nvfp4_mega_moe(
     const int smem_expert_count_size = align(
         num_experts * static_cast<int>(sizeof(uint32_t)), kSmemAlignment);
     const int smem_send_buffers_size = align(
-        static_cast<int>(layout::Buffer(layout::Data(num_bytes_per_pull), num_dispatch_warps, 1).get_num_bytes()),
+        static_cast<int>(layout::inference::Buffer(layout::inference::Data(num_bytes_per_pull), num_dispatch_warps, 1).get_num_bytes()),
         kSmemAlignment);
     const int smem_dispatch_size = smem_expert_count_size + smem_send_buffers_size;
 
@@ -192,7 +196,7 @@ static std::pair<int, int> get_pipeline_config_for_nvfp4_mega_moe(
 
     // Schedule task payloads
     constexpr int kNumScheduleStages = 2;
-    const int smem_task_info = kNumScheduleStages * static_cast<int>(sizeof(sched::TaskInfo<true>));
+    const int smem_task_info = kNumScheduleStages * static_cast<int>(sizeof(mega_moe::inference::TaskInfo<true>));
 
     // Barriers (stage-independent): dispatch + tensor memory full/empty + combine (2 per epilogue warp)
     // + schedule task publish full/empty barriers.
@@ -234,11 +238,13 @@ static NVFP4MegaMoEConfig get_nvfp4_mega_moe_config(
     const int& hidden, const int& intermediate_hidden,
     const int& num_ring_tokens,
     const int& num_sf_ring_tokens,
-    const bool shared_bf16 = false) {
+    const bool shared_bf16 = false,
+    const bool is_fp4_fp4_api = false) {
 
     // Block config
     const auto [cluster_size, block_m, store_block_m, block_k, num_epilogue_threads] =
-        get_block_config_for_nvfp4_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens);
+        get_block_config_for_nvfp4_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens,
+                                            is_fp4_fp4_api);
     DG_HOST_ASSERT(num_ring_tokens % block_m == 0);
     const int block_n = 128;
     const int load_block_m = block_m / 2;

@@ -27,10 +27,10 @@ static torch::stable::Tensor deep_gemm_arange_int64(int64_t end, torch::stable::
     constexpr int max_blocks = 4096;
     const auto required_blocks = 1 + (end - 1) / threads_per_block;
     const auto blocks = static_cast<unsigned int>(std::min<int64_t>(required_blocks, max_blocks));
-    const auto kernel = jit->compile("deep_gemm_arange_int64", R"(
+    const auto kernel = jit->compile("arange_int64", R"(
 #include <cstdint>
 
-extern "C" __global__ void deep_gemm_arange_int64_kernel(std::int64_t* output, std::int64_t end) {
+extern "C" __global__ void dg_arange_int64_kernel(std::int64_t* output, std::int64_t end) {
     const std::int64_t index = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
     for (std::int64_t i = index; i < end; i += stride)
@@ -149,7 +149,7 @@ static torch::stable::Tensor get_mn_major_tma_aligned_packed_ue8m0_tensor_torch(
     // First, convert into UE8M0 `uint8_t`
     const auto ue8m0_tensor = torch::stable::to(
         torch_compat::bitwise_right_shift(
-            torch_compat::view_dtype(sf_reshaped, torch::headeronly::ScalarType::Int), 23),
+            torch::stable::view(sf_reshaped, torch::headeronly::ScalarType::Int), 23),
         torch::headeronly::ScalarType::Byte);
 
     // Second, make padded packed tensors
@@ -163,7 +163,7 @@ static torch::stable::Tensor get_mn_major_tma_aligned_packed_ue8m0_tensor_torch(
     torch_compat::copy_(
         torch_compat::slice(torch_compat::slice(padded, 1, 0, mn), 2, 0, k), ue8m0_tensor);
     padded = torch::stable::view(
-        torch_compat::view_dtype(torch::stable::view(padded, {-1}), torch::headeronly::ScalarType::Int),
+        torch::stable::view(torch::stable::view(padded, {-1}), torch::headeronly::ScalarType::Int),
         {num_sf_batches, aligned_mn, aligned_k / 4});
 
     // Finally, transpose

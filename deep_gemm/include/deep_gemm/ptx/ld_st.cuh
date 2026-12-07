@@ -3,18 +3,12 @@
 #include <cuda/std/cstdint>
 #include <cuda_bf16.h>
 
+#include <cute/arch/copy_sm90_desc.hpp>
+
 #include <deep_gemm/common/exception.cuh>
 
 #if defined(DG_IN_CUDA_COMPILATION)
 namespace deep_gemm::ptx {
-
-CUTLASS_DEVICE uint32_t cvt_rs_bf16x2_f32(const float& lower, const float& upper,
-                                          const uint32_t& random_bits) {
-    uint32_t packed;
-    asm volatile("cvt.rs.bf16x2.f32 %0, %1, %2, %3;\n"
-                 : "=r"(packed) : "f"(upper), "f"(lower), "r"(random_bits));
-    return packed;
-}
 
 // Compatibility: 256 bits LD/ST instructions
 #if defined(CUDART_VERSION) and CUDART_VERSION >= 13000
@@ -72,6 +66,19 @@ struct SM90_U32x2_STSM_T {
 };
 
 template <typename dtype_t>
+struct SM90_U32x4_STSM_N {
+    CUTLASS_DEVICE static void
+    copy(dtype_t src_0, dtype_t src_1, dtype_t src_2, dtype_t src_3, void* smem_dst) {
+        DG_STATIC_ASSERT(sizeof(dtype_t) == sizeof(uint32_t), "Invalid dtype");
+        const uint32_t src[4] = {*reinterpret_cast<uint32_t*>(&src_0), *reinterpret_cast<uint32_t*>(&src_1),
+                                 *reinterpret_cast<uint32_t*>(&src_2), *reinterpret_cast<uint32_t*>(&src_3)};
+        asm volatile("stmatrix.sync.aligned.x4.m8n8.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                     :: "l"(__cvta_generic_to_shared(smem_dst)),
+                        "r"(src[0]), "r"(src[1]), "r"(src[2]), "r"(src[3]));
+    }
+};
+
+template <typename dtype_t>
 struct SM90_U32x4_STSM_T {
     CUTLASS_DEVICE static void
     copy(dtype_t src_0, dtype_t src_1, dtype_t src_2, dtype_t src_3, void* smem_dst) {
@@ -111,6 +118,31 @@ CUTLASS_DEVICE void fence_acq_rel_cta() {
     asm volatile("fence.acq_rel.cta;" ::: "memory");
 }
 
+CUTLASS_DEVICE void fence_acq_rel_cluster() {
+    asm volatile("fence.acq_rel.cluster;" ::: "memory");
+}
+
+CUTLASS_DEVICE void fence_async_global() {
+    asm volatile("fence.proxy.async.global;" ::: "memory");
+}
+
+// NOTES: the fork's name for `fence_async_global`
+CUTLASS_DEVICE void fence_proxy_async_global() {
+    fence_async_global();
+}
+
+// Invalid checkpoint rows return zero without issuing a global load.
+CUTLASS_DEVICE uint32_t ld_pred(const uint32_t* ptr, const bool pred) {
+    uint32_t ret;
+    asm volatile("{\n\t"
+                 ".reg .pred p;\n\t"
+                 "setp.ne.u32 p, %2, 0;\n\t"
+                 "mov.u32 %0, 0;\n\t"
+                 "@p ld.global.u32 %0, [%1];\n\t"
+                 "}\n" : "=&r"(ret) : "l"(ptr), "r"(static_cast<uint32_t>(pred)) : "memory");
+    return ret;
+}
+
 /// Shared memory
 CUTLASS_DEVICE uint32_t ld_shared(const uint32_t* ptr) {
     uint32_t ret;
@@ -139,6 +171,19 @@ CUTLASS_DEVICE uint4 ld_shared(const uint4* ptr) {
 CUTLASS_DEVICE float ld_shared(const float* ptr) {
     float ret;
     asm volatile("ld.shared.f32 %0, [%1];" : "=f"(ret) : "l"(__cvta_generic_to_shared(ptr)));
+    return ret;
+}
+
+// From a 32-bit shared memory address
+CUTLASS_DEVICE uint32_t ld_shared_u32(const uint32_t& smem_addr) {
+    uint32_t ret;
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(ret) : "r"(smem_addr));
+    return ret;
+}
+
+CUTLASS_DEVICE uint4 ld_shared_u32x4(const uint32_t& smem_addr) {
+    uint4 ret;
+    asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(ret.x), "=r"(ret.y), "=r"(ret.z), "=r"(ret.w) : "r"(smem_addr));
     return ret;
 }
 
@@ -205,6 +250,14 @@ CUTLASS_DEVICE uint32_t mapa_shared(const uint32_t& ptr, const uint32_t& dst_cta
     return mapped;
 }
 
+// One 32-bit word into the shared memory of a CTA of the cluster, completing bytes of its barrier
+template <typename Barrier>
+CUTLASS_DEVICE void st_async_cluster_u32(void* dst, const uint32_t& src, const uint32_t& dst_cta_idx, Barrier& barrier) {
+    const auto mapped_barrier_ptr = mapa_shared(static_cast<uint32_t>(__cvta_generic_to_shared(&barrier)), dst_cta_idx);
+    const auto mapped_dst_ptr = mapa_shared(static_cast<uint32_t>(__cvta_generic_to_shared(dst)), dst_cta_idx);
+    asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.u32 [%0], %1, [%2];" :: "r"(mapped_dst_ptr), "r"(src), "r"(mapped_barrier_ptr) : "memory");
+}
+
 template <class T, class Barrier>
 CUTLASS_DEVICE void st_async_cluster(T* dst, const T& src, const uint32_t& dst_cta_idx, Barrier& barrier) {
     DG_STATIC_ASSERT(sizeof(T) % 16 == 0, "Invalid cluster shared store size");
@@ -217,7 +270,7 @@ CUTLASS_DEVICE void st_async_cluster(T* dst, const T& src, const uint32_t& dst_c
     const auto u32_view = reinterpret_cast<const uint32_t*>(&src);
     for (int i = 0; i < sizeof(T) / 16; ++ i) {
         asm volatile(
-            "st.async.shared::cluster.mbarrier::complete_tx::bytes.u32.v4 [%0], {%1, %2, %3, %4}, [%5];" ::
+            "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1, %2, %3, %4}, [%5];" ::
             "r"(mapped_dst_ptr + i * 16),
             "r"(u32_view[i * 4]), "r"(u32_view[i * 4 + 1]), "r"(u32_view[i * 4 + 2]), "r"(u32_view[i * 4 + 3]),
             "r"(mapped_barrier_ptr)
@@ -233,14 +286,38 @@ CUTLASS_DEVICE void st_shared_bulk(void* smem_ptr, const uint32_t& num_bytes) {
 }
 
 /// Global memory
-constexpr uint64_t kEvictFirstCacheHint = 0x12f0000000000000;
+// Bypasses L1 and applies the given L2 eviction policy; `T` is `uint2` or `uint4`
+template <class T>
+CUTLASS_DEVICE T ld_global_no_allocate(const T* ptr, const cute::TMA::CacheHintSm100& hint) {
+    DG_STATIC_ASSERT(sizeof(T) == 8 or sizeof(T) == 16, "Only 8- and 16-byte vectors are supported");
 
-CUTLASS_DEVICE uint4 ld_evict_first(const uint4* ptr) {
-    uint4 value;
-    asm volatile("ld.weak.global.L1::no_allocate.L2::cache_hint.v4.b32 {%0, %1, %2, %3}, [%4], %5;"
-                 : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w)
-                 : "l"(ptr), "l"(kEvictFirstCacheHint));
+    const auto policy = static_cast<uint64_t>(hint);
+    T value;
+    if constexpr (sizeof(T) == 16) {
+        asm volatile("ld.weak.global.L1::no_allocate.L2::cache_hint.v4.b32 {%0, %1, %2, %3}, [%4], %5;"
+                     : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w)
+                     : "l"(ptr), "l"(policy));
+    } else {
+        asm volatile("ld.weak.global.L1::no_allocate.L2::cache_hint.v2.b32 {%0, %1}, [%2], %3;"
+                     : "=r"(value.x), "=r"(value.y) : "l"(ptr), "l"(policy));
+    }
     return value;
+}
+
+// The loaded part is normally used once and evicted soon
+CUTLASS_DEVICE uint4 ld_evict_first(const uint4* ptr) {
+    return ld_global_no_allocate(ptr, cute::TMA::CacheHintSm100::EVICT_FIRST);
+}
+
+CUTLASS_DEVICE void st_evict_first(uint4* ptr, const uint4& value) {
+    const auto policy = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_FIRST);
+    asm volatile("st.weak.global.L1::no_allocate.L2::cache_hint.v4.b32 [%0], {%1, %2, %3, %4}, %5;"
+                 :: "l"(ptr), "r"(value.x), "r"(value.y), "r"(value.z), "r"(value.w), "l"(policy));
+}
+
+CUTLASS_DEVICE void st_evict_first(float* ptr, const float2& v0, const float2& v1, const float2& v2, const float2& v3) {
+    asm volatile("st.weak.global.L1::no_allocate.L2::evict_first.v8.f32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
+                 :: "l"(ptr), "f"(v0.x), "f"(v0.y), "f"(v1.x), "f"(v1.y), "f"(v2.x), "f"(v2.y), "f"(v3.x), "f"(v3.y));
 }
 
 // Store the low 16 bits of a packed pair: the `.b16` store truncates a 32-bit source register
@@ -251,6 +328,13 @@ CUTLASS_DEVICE void st_global_low_bf16(nv_bfloat16* ptr, const nv_bfloat162& val
 CUTLASS_DEVICE uint32_t ld_global_cg(const uint32_t* ptr) {
     uint32_t ret;
     asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(ret) : "l"(ptr));
+    return ret;
+}
+
+CUTLASS_DEVICE uint4 ld_global_cg(const uint4* ptr) {
+    uint4 ret;
+    asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(ret.x), "=r"(ret.y), "=r"(ret.z), "=r"(ret.w) : "l"(ptr));
     return ret;
 }
 
@@ -280,6 +364,10 @@ CUTLASS_DEVICE uint64_t ld_acq_sys(const uint64_t* ptr) {
 
 CUTLASS_DEVICE void st_relaxed_sys(const uint64_t* ptr, const uint64_t& value) {
     asm volatile("st.L1::no_allocate.relaxed.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(value));
+}
+
+CUTLASS_DEVICE void st_relaxed_sys(const uint32_t* ptr, const uint32_t& value) {
+    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(value) : "memory");
 }
 
 /// Atomics
@@ -335,8 +423,20 @@ CUTLASS_DEVICE void st_rel_sys(const uint64_t* ptr, const uint64_t& value) {
     asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(value) : "memory");
 }
 
+CUTLASS_DEVICE void st_rel_sys(const uint32_t* ptr, const uint32_t& value) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(value) : "memory");
+}
+
+CUTLASS_DEVICE void st_rel_sys(const int* ptr, const int& value) {
+    asm volatile("st.release.sys.global.s32 [%0], %1;" :: "l"(ptr), "r"(value) : "memory");
+}
+
 CUTLASS_DEVICE void red_add_rel(const uint32_t* ptr, const uint32_t& value) {
-    asm volatile("red.release.gpu.global.add.u32 [%0], %1;" :: "l"(ptr), "r"(value));
+    asm volatile("red.release.gpu.global.add.u32 [%0], %1;" :: "l"(ptr), "r"(value) : "memory");
+}
+
+CUTLASS_DEVICE void red_async_inc_rel(const uint32_t* ptr) {
+    asm volatile("red.async.release.gpu.global.add.u32 [%0], 1;" :: "l"(ptr) : "memory");
 }
 
 CUTLASS_DEVICE void red_async_inc_rel(const uint64_t* ptr) {
@@ -345,6 +445,14 @@ CUTLASS_DEVICE void red_async_inc_rel(const uint64_t* ptr) {
 
 CUTLASS_DEVICE void red_add_rel_sys(const int* ptr, const int& value) {
     asm volatile("red.release.sys.global.add.s32 [%0], %1;" :: "l"(ptr), "r"(value));
+}
+
+CUTLASS_DEVICE void red_add_rel_sys(const uint64_t* ptr, const uint64_t& value) {
+    asm volatile("red.release.sys.global.add.u64 [%0], %1;" :: "l"(ptr), "l"(value) : "memory");
+}
+
+CUTLASS_DEVICE void red_add_relaxed_sys(const uint64_t* ptr, const uint64_t& value) {
+    asm volatile("red.relaxed.sys.global.add.u64 [%0], %1;" :: "l"(ptr), "l"(value));
 }
 
 CUTLASS_DEVICE int ld_acq_sys(const int* ptr) {

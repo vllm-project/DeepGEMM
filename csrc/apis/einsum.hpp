@@ -225,7 +225,7 @@ static void fp8_bmm(const torch::stable::Tensor& a, const torch::stable::Tensor&
                     const std::string& compiled_dims,
                     const std::shared_ptr<EpilogueClass>& epilogue_class,
                     const bool& use_128x4_sfd_layout) {
-    // The FP8 output pair and a user `FP8Quantization` are two spellings of the same epilogue
+    // The FP8 output pair is shorthand for `FP8CastWithClamp` without clamping
     const auto d_fp8 = std::get_if<std::pair<torch::stable::Tensor, torch::stable::Tensor>>(&d);
     const auto d_tensor = d_fp8 != nullptr ? d_fp8->first : std::get<torch::stable::Tensor>(d);
     auto merged_epilogue_class = epilogue_class;
@@ -233,7 +233,7 @@ static void fp8_bmm(const torch::stable::Tensor& a, const torch::stable::Tensor&
     if (d_fp8 != nullptr) {
         DG_HOST_ASSERT(epilogue_class == nullptr and "The FP8 output pair supports no other epilogue");
         sfd = d_fp8->second;
-        merged_epilogue_class = std::make_shared<FP8QuantizationEpilogue>(d_fp8->second, use_128x4_sfd_layout);
+        merged_epilogue_class = std::make_shared<FP8CastWithClampEpilogue>(d_fp8->second, std::nullopt, std::nullopt, use_128x4_sfd_layout);
     } else {
         DG_HOST_ASSERT(not use_128x4_sfd_layout and "The 128x4 SFD layout requires the FP8 output pair");
         sfd = merged_epilogue_class != nullptr ? merged_epilogue_class->output_sfd() : std::nullopt;
@@ -322,42 +322,42 @@ static void fp8_einsum(const std::string& expr,
         // NOTES: the FP8 output SF columns are flattened over D's last two dims (matching a
         //        per-token cast of `d.flatten(1, 2)`), so the SF layout is invariant under
         //        the `(b, h)` permute of the data dims
-        const auto perm_a = torch_compat::permute(a.first, {1, 0, 2});
-        const auto perm_sfa = torch_compat::permute(a.second, {1, 0, 2});
+        const auto perm_a = torch::stable::permute(a.first, {1, 0, 2});
+        const auto perm_sfa = torch::stable::permute(a.second, {1, 0, 2});
         auto perm_d = d;
         if (const auto d_fp8 = std::get_if<std::pair<torch::stable::Tensor, torch::stable::Tensor>>(&perm_d))
-            d_fp8->first = torch_compat::permute(d_fp8->first, {1, 0, 2});
+            d_fp8->first = torch::stable::permute(d_fp8->first, {1, 0, 2});
         else
-            std::get<torch::stable::Tensor>(perm_d) = torch_compat::permute(
+            std::get<torch::stable::Tensor>(perm_d) = torch::stable::permute(
                 std::get<torch::stable::Tensor>(perm_d), {1, 0, 2});
         const auto perm_c = c.has_value()
-            ? std::make_optional(torch_compat::permute(c.value(), {1, 0, 2}))
+            ? std::make_optional(torch::stable::permute(c.value(), {1, 0, 2}))
             : std::nullopt;
         fp8_bmm(perm_a, perm_sfa, b.first, b.second, perm_d, perm_c, recipe, "nk", epilogue_class, use_128x4_sfd_layout);
     } else if (expr == "bhd,hdr->bhr" and (arch_major == 10 or arch_major == 12)) {
         // (batch_size, m, n, k): (h, b, r, d)
         DG_HOST_ASSERT(std::holds_alternative<torch::stable::Tensor>(d));
-        const auto perm_a = torch_compat::permute(a.first, {1, 0, 2});
-        const auto perm_sfa = torch_compat::permute(a.second, {1, 0, 2});
+        const auto perm_a = torch::stable::permute(a.first, {1, 0, 2});
+        const auto perm_sfa = torch::stable::permute(a.second, {1, 0, 2});
         // SM120: B is MN-major after permute; .contiguous() to K-major (scalar MN-major path ~3x slower)
-        const auto perm_b_view = torch_compat::permute(b.first, {0, 2, 1});
+        const auto perm_b_view = torch::stable::permute(b.first, {0, 2, 1});
         const auto perm_b = arch_major == 12 ? torch::stable::contiguous(perm_b_view) : perm_b_view;
-        const auto perm_sfb = torch_compat::permute(b.second, {0, 2, 1});
-        const auto perm_d = torch_compat::permute(std::get<torch::stable::Tensor>(d), {1, 0, 2});
+        const auto perm_sfb = torch::stable::permute(b.second, {0, 2, 1});
+        const auto perm_d = torch::stable::permute(std::get<torch::stable::Tensor>(d), {1, 0, 2});
         const auto perm_c = c.has_value()
-            ? std::make_optional(torch_compat::permute(c.value(), {1, 0, 2}))
+            ? std::make_optional(torch::stable::permute(c.value(), {1, 0, 2}))
             : std::nullopt;
         fp8_bmm(perm_a, perm_sfa, perm_b, perm_sfb, perm_d, perm_c, recipe, "nk", epilogue_class, use_128x4_sfd_layout);
     } else if (expr == "bhd,bhr->hdr" and (arch_major == 10 or arch_major == 12)) {
         // (batch_size, m, n, k): (h, d, r, b)
         DG_HOST_ASSERT(std::holds_alternative<torch::stable::Tensor>(d));
         // SM120: A/B are MN-major after permute; force K-major (MN-major A unsupported, scalar path ~3x slower)
-        const auto perm_a_view = torch_compat::permute(a.first, {1, 2, 0});
+        const auto perm_a_view = torch::stable::permute(a.first, {1, 2, 0});
         const auto perm_a = arch_major == 12 ? torch::stable::contiguous(perm_a_view) : perm_a_view;
-        const auto perm_sfa = torch_compat::permute(a.second, {1, 2, 0});
-        const auto perm_b_view = torch_compat::permute(b.first, {1, 2, 0});
+        const auto perm_sfa = torch::stable::permute(a.second, {1, 2, 0});
+        const auto perm_b_view = torch::stable::permute(b.first, {1, 2, 0});
         const auto perm_b = arch_major == 12 ? torch::stable::contiguous(perm_b_view) : perm_b_view;
-        const auto perm_sfb = torch_compat::permute(b.second, {1, 2, 0});
+        const auto perm_sfb = torch::stable::permute(b.second, {1, 2, 0});
         fp8_bmm(perm_a, perm_sfa, perm_b, perm_sfb, d, c, recipe, "mn", epilogue_class, use_128x4_sfd_layout);
     } else {
         DG_HOST_UNREACHABLE(std::format("Unsupported einsum expression: {}", expr));
@@ -373,8 +373,9 @@ static void einsum(const std::string& expr,
                    const torch::stable::Tensor& d, const std::optional<torch::stable::Tensor>& c,
                    const int64_t& epilogue_kind,
     const std::optional<double>& epilogue_alpha,
-    const std::optional<torch::stable::Tensor>& epilogue_sfd) {
-    einsum::einsum(expr, a, b, d, c, epilogue_class::unwrap(epilogue_kind, epilogue_alpha, epilogue_sfd));
+    const std::optional<torch::stable::Tensor>& epilogue_sfd,
+    const std::optional<torch::stable::Tensor>& epilogue_aux) {
+    einsum::einsum(expr, a, b, d, c, epilogue_class::unwrap(epilogue_kind, epilogue_alpha, epilogue_sfd, epilogue_aux));
 }
 
 static void fp8_einsum(const std::string& expr,
@@ -386,19 +387,20 @@ static void fp8_einsum(const std::string& expr,
                        const bool& use_128x4_sfd_layout,
                        const int64_t& epilogue_kind,
     const std::optional<double>& epilogue_alpha,
-    const std::optional<torch::stable::Tensor>& epilogue_sfd) {
+    const std::optional<torch::stable::Tensor>& epilogue_sfd,
+    const std::optional<torch::stable::Tensor>& epilogue_aux) {
     std::variant<torch::stable::Tensor, std::pair<torch::stable::Tensor, torch::stable::Tensor>> output = d;
     if (sfd.has_value()) output = std::make_pair(d, *sfd);
     einsum::fp8_einsum(expr, {a, sfa}, {b, sfb}, output, c, list_to_tuple3(recipe),
-                       epilogue_class::unwrap(epilogue_kind, epilogue_alpha, epilogue_sfd), use_128x4_sfd_layout);
+                       epilogue_class::unwrap(epilogue_kind, epilogue_alpha, epilogue_sfd, epilogue_aux), use_128x4_sfd_layout);
 }
 } // namespace deep_gemm::torch_registration
 
 STABLE_TORCH_LIBRARY_FRAGMENT(deep_gemm, m) {
     m.def(
-        "einsum(str expr, Tensor a, Tensor b, Tensor(d!) d, Tensor? c=None, int epilogue_kind=0, float? epilogue_alpha=None, Tensor? epilogue_sfd=None) -> ()");
+        "einsum(str expr, Tensor a, Tensor b, Tensor(d!) d, Tensor? c=None, int epilogue_kind=0, float? epilogue_alpha=None, Tensor? epilogue_sfd=None, Tensor? epilogue_aux=None) -> ()");
     m.def(
-        "fp8_einsum(str expr, Tensor a, Tensor sfa, Tensor b, Tensor sfb, Tensor(d!) d, Tensor? c=None, int[3] recipe, Tensor(sfd!)? sfd=None, bool use_128x4_sfd_layout=False, int epilogue_kind=0, float? epilogue_alpha=None, Tensor? epilogue_sfd=None) -> ()");
+        "fp8_einsum(str expr, Tensor a, Tensor sfa, Tensor b, Tensor sfb, Tensor(d!) d, Tensor? c=None, int[3] recipe, Tensor(sfd!)? sfd=None, bool use_128x4_sfd_layout=False, int epilogue_kind=0, float? epilogue_alpha=None, Tensor? epilogue_sfd=None, Tensor? epilogue_aux=None) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(deep_gemm, CUDA, m) {

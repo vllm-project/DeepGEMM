@@ -12,6 +12,10 @@ namespace deep_gemm::layout {
 
 static constexpr int kNumCandidateBlockMs = 8;
 static constexpr int kCandidateBlockM[kNumCandidateBlockMs] = {8, 16, 32, 64, 96, 128, 192, 240};
+
+// SM90 128x128 block weight SF: each pipeline stage loads a box of 4 FP32 block scales into storage padded to 128 bytes for TMA
+static constexpr uint32_t kNumBlockSFWords = 4;
+static constexpr uint32_t kNumBlockSFStageWords = 32;
 static constexpr int kMaxCandidateBlockM = 240;
 static constexpr int kMinCandidateBlockM = 8;
 static constexpr int kLCMCandidateBlockM = 1920;
@@ -69,8 +73,9 @@ struct alignas(128) MegaMoESignals {
     uint32_t shared_l1_task_count[kNumDeviceLocalityDomains];
     uint32_t shared_l2_task_count[kNumDeviceLocalityDomains];
 
-    // Combine readiness: `combine_ready_grid_idx[peer] == own grid index` means the peer's L2 writes into this
-    // rank are done; grid indices are unique per launch, so no reset is needed. Peers push theirs during dispatch.
+    // Combine readiness: a peer sets `combine_ready_grid_idx[peer]` to the grid index + 1 that this rank pushed into
+    // the peer's `peer_grid_idx` during dispatch, once its L2 writes into this rank are done.
+    // Dispatch resets readiness before the pull barrier because graph replay can reuse grid indices.
     alignas(128) uint64_t combine_ready_grid_idx[kNumMaxRanks];
     alignas(128) uint64_t peer_grid_idx[kNumMaxRanks];
 

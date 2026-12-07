@@ -8,6 +8,8 @@ Despite its lightweight design, DeepGEMM's performance matches or exceeds expert
 
 ## News
 
+- 2026.11.26: Mega MoE fused RMSNorm & low-latency optimizations, GEMM FP8 stochastic rounding & bias support, experimental fused kernels and more.
+    - Please see [#525](https://github.com/deepseek-ai/DeepGEMM/pull/525) for more details.
 - 2026.09.30
   - DeepGEMM Ascend is available! Check [DeepGEMM-Ascend](https://github.com/deepseek-ai/DeepGEMM-Ascend/) for more details
   - Add more optimizations, including locality domain features, check [#462](https://github.com/deepseek-ai/DeepGEMM/pull/462) for more details
@@ -32,7 +34,7 @@ Despite its lightweight design, DeepGEMM's performance matches or exceeds expert
 - Python 3.10 or higher
 - Compilers and standard libraries with C++20 `<format>` support
 - CUDA Toolkit 12.9 or higher
-- PyTorch 2.11 or higher
+- PyTorch 2.14 or higher to build; PyTorch 2.11 or higher at runtime (stable ABI)
 - CUTLASS 4.0 or higher (could be cloned by Git submodule)
 
 ### Development
@@ -85,6 +87,8 @@ Please note that operations like input transposition or FP8 casting must be hand
 
 To perform a basic non-grouped FP8 GEMM, call the `fp8_gemm_{nt, nn, tn, tt}` function. For more details, please refer to the function documentation.
 
+On SM100, dense BF16 and FP8/FP4 GEMMs accept a contiguous `[1, N]` bias through `c`: `D = A @ B.T + bias`, including when `M = 1`. Bias must match the BF16/FP32 output's dtype and device, and its memory must not overlap D. Bias cannot be combined with `alpha` (including 1), an explicit `epilogue` (including `Identity`), or FP8 output quantization. Other full `[M, N]` C inputs retain normal accumulation, including in-place `C = D` when `M = 1`.
+
 #### Grouped GEMMs (contiguous layout)
 
 Unlike traditional grouped GEMMs in CUTLASS, DeepGEMM groups only the M-axis, while N and K must remain fixed. This design is tailored for scenarios where experts in an MoE model share the same shape. For training forward passes or inference prefilling, where each expert may process a varying number of tokens, we concatenate these tokens into a single tensor, referred to as the "contiguous" layout. Note that each expert segment must be aligned to the GEMM M block size (`get_mk_alignment_for_contiguous_layout()`).  For more information, please refer to the `m_grouped_fp8_gemm_{nt, nn}_contiguous` function documentation.
@@ -122,37 +126,26 @@ out_ij = out_ij.sum()  # Scalar
 
 For more details and the paged version `fp8_fp4_paged_mqa_logits`, please refer to `tests/test_attention.py`.
 
-#### Mega MoE
+#### Mega MoE inference
 
-Mega MoE fuses and overlaps EP dispatch, linear 1 and linear 2 (FP8xFP4 or FP8xFP8), a gated activation, and EP combine into a single mega-kernel, overlapping NVLink communication and tensor core computation. It requires multi-process launch with symmetric memory. Usage:
+Mega MoE fuses and overlaps EP dispatch, linear 1 and linear 2, an activation, and EP combine into a single mega-kernel, overlapping NVLink communication and tensor core computation. It requires multi-process launch with symmetric memory. FP8 inputs with FP8/FP4 weights: `x` and each weight are `(data, sf)` tuples; the caller allocates `y` (BF16, or FP32 on SM100, optionally with a fused RMSNorm via `rms_weights` / `rms_eps`). The `_inference` names are upstream's SM100 API. The legacy names (`SymmBuffer`, `get_symm_buffer_for_mega_moe`, `get_block_m_for_mega_moe`, `transform_weights_for_mega_moe`, `fp8_fp4_mega_moe`, `bf16_mega_moe`, `fp4_fp4_mega_moe`) take the same arguments plus the fork's: they also run SM90, FP4 x FP4 (`mma_type='fp4xfp4'`), and BF16 with the post-expert norm or TRT-LLM weights (`post_expert_norm_gamma`, `weight_layout='trtllm'`). See [Mega MoE: upstream files and fork files](AI/mega-moe-fork.md).
 
 ```python
-# Allocate symmetric memory buffer
-# NOTES: requires PyTorch >= 2.9
-buffer = deep_gemm.get_symm_buffer_for_mega_moe(
+buffer = deep_gemm.get_symm_buffer_for_mega_moe_inference(
     group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
-    mma_type='fp8xfp4',  # Use 'fp8xfp8' for FP8 routed-expert weights
+    mma_type='fp8xfp4',  # Or 'fp8xfp8'
 )
+l1, l2 = deep_gemm.transform_weights_for_mega_moe_inference(l1_weights, l2_weights)
 
-# Transform weights (FP4 or FP8 with UE8M0 SF) into the required layout
-transformed_l1, transformed_l2 = deep_gemm.transform_weights_for_mega_moe(l1_weights, l2_weights)
-
-# (Optional) Localize weights into locality domains
-transformed_l1 = (deep_gemm.localize(transformed_l1[0]), transformed_l1[1])
-transformed_l2 = (deep_gemm.localize(transformed_l2[0]), transformed_l2[1])
-deep_gemm.destroy_localizer()
-
-# Copy inputs into the buffer before each call
-# You may fuse these into previous kernels
-buffer.x[:num_tokens].copy_(x_fp8)
-buffer.x_sf[:num_tokens].copy_(x_sf)
+buffer.x[:num_tokens].copy_(x[0])
+buffer.x_sf[:num_tokens].copy_(x[1])
 buffer.topk_idx[:num_tokens].copy_(topk_idx)
 buffer.topk_weights[:num_tokens].copy_(topk_weights)
 
 # Run the fused mega MoE kernel
 y = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
-deep_gemm.fp8_fp4_mega_moe(
-    y, transformed_l1, transformed_l2, buffer,
+deep_gemm.fp8_fp4_mega_moe_inference(
+    y, l1, l2, buffer,
     activation_alpha=1.0,
     activation_beta=0.0,
 )
@@ -169,13 +162,40 @@ branch unchanged, matching an unset `situ_linear_beta` in FlashInfer.
 `activation_alpha` must be positive, and `activation_clamp` applies only to
 SwiGLU.
 
-For the full example with multi-process setup and benchmarking, please refer to `tests/test_mega_moe.py`.
+On SM100, the legacy `fp8_fp4_mega_moe` API selects the fork extension when the
+buffer is allocated with `activation='relu2'` or `with_post_expert_norm=True`.
+`FP8_FP4_MEGA_MOE_ACTIVATIONS` lists supported activations for this SM100 API.
+An extension buffer continues to select the extension on launches that omit the norm scales.
+For ReLU² the L1 weights have `intermediate_hidden` rows without gate/up
+interleaving. Both widths must be multiples of 256 and
+`intermediate_hidden <= 8192`. Use the same activation for the buffer, weight
+transform and launch.
+
+With `with_post_expert_norm=True`, pass `post_expert_norm_scales` (contiguous,
+16-byte-aligned FP32 `[num_local_experts + has_shared, hidden]`) and a finite,
+positive `post_expert_norm_eps` to the launch. Each route is RMS-normalized
+before the weighted sum and uses its own post-RMS scale. Unlike
+`post_expert_norm_gamma` on BF16 and NVFP4, the scale is excluded from the
+squared norm. The optional final row scales the whole shared expert output.
+
+For BF16 shared experts with ReLU², set `shared_dtype=torch.bfloat16` on the
+buffer, pass the two BF16 shared weights directly, and supply the contiguous,
+16-byte-aligned BF16 input as `x_bf16`. Its address must stay stable during
+CUDA graph replay.
+
+On SM90, `fp8_fp4_mega_moe` takes FP4 or FP8 routed weights (`mma_type='fp8xfp4'` or `'fp8xfp8'`) with `swiglu` or `swiglustep` only.
+Its recipe is `(1, 1, 128)`, the default there: `buffer.x_sf` holds one FP32 scale `amax / 448` per 128 channels, as the bits of each word.
+FP8 routed and shared weights take `float32` 128x128 block scales, `[E, N / 128, K / 128]`, through `transform_weights_for_mega_moe`.
+`transform_weights_for_mega_moe` also re-encodes the weights and SF for SM90, first raises FP4 groups more than 11 exponents below their row maximum (re-rounding their codes), then asserts that the SF exponents of each FP4 weight row span at most 11; 32-element groups with all-zero codes are exempt (without the weights, only 128-channel blocks whose 4 exponents are all 0), and rows with a maximum exponent below 7 (such as zero padding) get a zero scale.
+
+For the full example with multi-process setup and benchmarking, please refer to `tests/test_mega_moe_inference.py` (the `_inference` names); `tests/test_mega_moe_ext.py` checks the legacy names against a PyTorch reference.
 
 For native NVFP4 routed experts with fused MXFP8 or BF16 shared experts, use
-`NVFP4SymmBuffer(...)` and `deep_gemm.nvfp4_mega_moe`.
+`NVFP4SymmBuffer(...)` and `deep_gemm.nvfp4_mega_moe`; `deep_gemm.fp4_fp4_mega_moe` runs the same kernel with
+per-expert gate/up and down-projection input scales, the post-expert norm and TRT-LLM weights.
 Set `shared_dtype=torch.bfloat16` on the buffer for BF16 shared experts.
 See [NVFP4 MegaMoE](AI/nvfp4-mega-moe.md) for scale layouts, global scales,
-and the MiniMax M3 correctness/performance sweep in `tests/test_nvfp4_mega_moe.py`.
+and the correctness test of both APIs in `tests/test_nvfp4_mega_moe.py`.
 
 #### Utilities
 
