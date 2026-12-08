@@ -77,6 +77,8 @@ template <
     typename weight_dtype_t, typename output_dtype_t,
     // FP8 (e4m3) shared experts read the dispatched FP8 tokens, BF16 ones (ReLU^2 only) the caller's BF16 tokens
     typename shared_dtype_t,
+    // TRT-LLM MXFP4 ReLU^2 routed weights: both linears 32-row shuffled, block-swizzled SFs; shared ones stay native
+    bool kUseTrtllmWeights,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * (kGatedActivation ? 2 : 1),
     uint32_t L1_SHAPE_K = kHidden,
@@ -146,6 +148,8 @@ sm100_fp8_fp4_mega_moe_ext_impl(
     DG_STATIC_ASSERT(kSharedBF16 or cute::is_same_v<shared_dtype_t, cutlass::float_e4m3_t>, "Invalid shared expert type");
     DG_STATIC_ASSERT(not kSharedBF16 or not kGatedActivation,
                      "BF16 shared experts run with ReLU^2 only");
+    DG_STATIC_ASSERT(not kUseTrtllmWeights or (not kGatedActivation and (not kHasShared or kSharedBF16)),
+                     "TRT-LLM weights run with ReLU^2 and no or BF16 shared experts");
 
     // Activation checks
     DG_STATIC_ASSERT(not kUseSiTU or (kActivationClamp == cute::numeric_limits<float>::infinity() and not kClampAfterSilu),
@@ -991,10 +995,21 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                             shared_storage.full_barriers[stage_idx].arrive(0u);
                         }
                     } else {
-                        tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t, 4>(
-                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, half_n_idx, half_idx, expert_idx);
-                        tma::copy<BLOCK_N, 1, 0>(
-                            tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
+                        if constexpr (kUseTrtllmWeights) {
+                            // Maps `(K, 4, 8, N / 32, E)` and `(4, 4, 8, K / 128, E * N / 128)` undo TRT's 32-row shuffle
+                            tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t, 5>(
+                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2,
+                                k_idx, 0u, 0u, n_idx / 32, expert_idx);
+                            cute::SM100_TMA_2SM_LOAD_5D::copy(
+                                tensor_map_sfb_ptr, reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]),
+                                static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_NORMAL), shared_storage.smem_sfb[stage_idx],
+                                0u, 0u, 0u, k_block_idx * (BLOCK_K / 128), (expert_idx * shape_n + n_idx) / 128);
+                        } else {
+                            tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t, 4>(
+                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, half_n_idx, half_idx, expert_idx);
+                            tma::copy<BLOCK_N, 1, 0>(
+                                tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
+                        }
                         if (is_leader_cta) {
                             constexpr uint32_t kNumWeightBytes = sizeof(SharedStorage::smem_b[0]) * 2 /
                                 (kIsWeightFP8 ? 1 : 2);

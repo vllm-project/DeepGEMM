@@ -39,13 +39,13 @@ Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 | File | What it adds |
 | --- | --- |
 | `impls/sm100_bf16_mega_moe_ext.cuh`, `csrc/jit_kernels/impls/sm100_bf16_mega_moe_ext.hpp`, `csrc/apis/bf16_mega_moe_ext.hpp` | `sm100_bf16_mega_moe_ext`: upstream's BF16 kernel plus barrier-free dispatch (the last SM to count an expert publishes its count), direct coalesced combine stores, the post-expert norm and TRT-LLM weights. Op `bf16_mega_moe_ext(..., weight_layout)`, behind every legacy `bf16_mega_moe` call |
-| `impls/sm100_fp8_fp4_mega_moe_ext.cuh`, `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe_ext.hpp`, `csrc/jit_kernels/heuristics/fp8_fp4_mega_moe_ext.hpp`, `csrc/apis/fp8_fp4_mega_moe_ext.hpp` | The SM100 FP8/FP4 extension for ReLU², per-expert output RMSNorm and BF16 shared experts behind the legacy API |
+| `impls/sm100_fp8_fp4_mega_moe_ext.cuh`, `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe_ext.hpp`, `csrc/jit_kernels/heuristics/fp8_fp4_mega_moe_ext.hpp`, `csrc/apis/fp8_fp4_mega_moe_ext.hpp` | The SM100 FP8/FP4 extension for ReLU², per-expert output RMSNorm, BF16 shared experts and MXFP4 ReLU² TRT-LLM weights behind the legacy API |
 | `layout/mega_moe_ext.cuh` | `MegaMoEExtBuffer`: upstream's `MegaMoEBuffer` with optional post-expert norm partials and a BF16 shared L2 buffer on the FP8/FP4 extension |
 | `impls/sm100_nvfp4_mega_moe.cuh`, `layout/nvfp4_mega_moe.cuh`, `csrc/jit_kernels/{impls,heuristics}/*nvfp4_mega_moe.hpp`, `csrc/apis/nvfp4_mega_moe.hpp`, `deep_gemm/mega_moe/nvfp4.py` | The NVFP4 kernel behind both `nvfp4_mega_moe` (`NVFP4SymmBuffer`) and `fp4_fp4_mega_moe` (`FP4SymmBuffer`): packed E2M1 with per-16 E4M3 scales, MXFP8 or BF16 shared experts (from the buffer, or from the caller's `x_bf16`), per-expert gate/up L1 alphas, per-expert L2 input scales folded in by the kernel, per-token input scales, the post-expert norm, TRT-LLM weights; for the FP4 x FP4 API only, dev's B300 EP4 decode tile (`get_block_m_for_fp4_fp4_mega_moe`). See [NVFP4 MegaMoE](nvfp4-mega-moe.md) |
 | `deep_gemm/include/deep_gemm/ptx/nvfp4.cuh`, `deep_gemm/utils/nvfp4.py` | NVFP4 PTX helpers of the NVFP4 kernel, and NVFP4 quantization utilities for callers and tests |
 | `scheduler/mega_moe/decode_shaped.cuh` | `DecodeShapedMegaMoEScheduler`: upstream's scheduler with the NVFP4 kernel's decode-shaped L1 rule (small tiles without ring reuse claim every L1 task before L2 tasks) |
 | `epilogue/post_expert_norm.cuh` | Shared partial reduction and RMS-scale calculation. BF16 and NVFP4 square `x * gamma`. The FP8/FP4 extension squares the unscaled output and uses a per-expert gain |
-| `layout/trtllm_weights.cuh`, `csrc/jit_kernels/impls/trtllm_weights.hpp`, `deep_gemm/mega_moe/trtllm.py` | The TRT-LLM MoE weight layouts, shared by the BF16 and NVFP4 fork kernels: B-tile (and NVFP4 scale) loads that undo TRT's row shuffles, the `[up; gate]` order, and the L1 output channel mapping; the host tensor maps; `weight_layout` validation |
+| `layout/trtllm_weights.cuh`, `csrc/jit_kernels/impls/trtllm_weights.hpp`, `deep_gemm/mega_moe/trtllm.py` | The TRT-LLM MoE weight layouts, shared by the BF16, NVFP4 and FP8/FP4 fork kernels: B-tile (and NVFP4 scale) loads that undo TRT's row shuffles, the `[up; gate]` order, and the L1 output channel mapping; the host tensor maps; `weight_layout` validation |
 | `impls/sm90_fp8_fp4_mega_moe.cuh`, `layout/mega_moe.cuh`, `scheduler/mega_moe.cuh`, `csrc/jit_kernels/impls/sm90_fp8_fp4_mega_moe.hpp` | The SM90 kernel on the layout from before upstream's inference rework, frozen (kept byte-identical) |
 | `csrc/jit_kernels/heuristics/mega_moe_sm90.hpp`, `csrc/apis/sm90_mega_moe.hpp`, `deep_gemm/mega_moe/sm90.py` | SM90 heuristics, sizing, slicing and launch (ops `*_sm90_mega_moe`), and the SM90 weight transforms. `apis/sm90_mega_moe.hpp` includes the heuristics before the frozen launcher, which expects them |
 | `deep_gemm/mega/__init__.py`, `deep_gemm/mega/nvfp4.py` | The pre-`mega_moe` package names, re-exporting the legacy names |
@@ -113,4 +113,11 @@ done
 "${run[@]}" --num-processes 8 --num-experts 256 --num-topk 8 --hidden 8192 \
     --intermediate-hidden 1024 --num-max-tokens-per-rank 256 --num-tokens 37 \
     --mma-type fp8xfp4 --activation relu2 --shared-dtype bf16 --post-expert-norm 1
+for shared in "--shared-dtype bf16" "--num-shared-experts 0"; do
+    "${run[@]}" "${small[@]}" --mma-type fp8xfp4 --activation relu2 $shared \
+        --post-expert-norm 1 --weight-layout trtllm
+done
+"${run[@]}" --num-processes 8 --num-experts 256 --num-topk 8 --hidden 8192 \
+    --intermediate-hidden 1024 --num-max-tokens-per-rank 256 --num-tokens 37 \
+    --mma-type fp8xfp4 --activation relu2 --shared-dtype bf16 --post-expert-norm 1 --weight-layout trtllm
 ```
