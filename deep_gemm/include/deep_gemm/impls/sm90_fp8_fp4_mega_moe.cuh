@@ -141,10 +141,12 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     DG_STATIC_ASSERT(kNumNonMathThreads == 128, "Invalid number of non-math threads");
     DG_STATIC_ASSERT(kNumMathThreads == 256, "Invalid number of math threads");
     DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
-    // Pull-dedup packs only the alias flag into the source entry; the staging
-    // slot lives in the per-(source rank, token) map and is looked up at pull
-    // time, so there is no packing limit on num_max_tokens_per_rank
-    DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
+    // Pull-dedup packs only the alias flag (bit31) into the source entry; the staging
+    // slot lives in the per-(source rank, token) map and is looked up at pull time,
+    // so the entry's remaining 31 bits hold token_topk_idx
+    DG_STATIC_ASSERT(not kEnablePullDedup or
+                     kNumMaxTokensPerRank * kNumTopk <= ((1u << 31) - 1u),
+                     "Pull-dedup entry overflows 31 bits");
 
     // Thread indices
     const uint32_t cta_rank_in_cluster = cute::block_rank_in_cluster();
