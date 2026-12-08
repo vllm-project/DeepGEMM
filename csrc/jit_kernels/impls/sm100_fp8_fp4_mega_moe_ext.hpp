@@ -11,6 +11,7 @@
 #include "../../utils/exception.hpp"
 #include "../heuristics/fp8_fp4_mega_moe_ext.hpp"
 #include "runtime_utils.hpp"
+#include "trtllm_weights.hpp"
 
 namespace deep_gemm::fp8_fp4_ext {
 
@@ -40,7 +41,8 @@ static void sm100_fp8_fp4_mega_moe_ext(
     const float& rms_eps,
     const bool& gated_activation,
     const void* post_expert_norm_scales,
-    const float& post_expert_norm_eps
+    const float& post_expert_norm_eps,
+    const bool& use_trtllm_weights
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -87,8 +89,16 @@ static void sm100_fp8_fp4_mega_moe_ext(
         1, 0, 0, false,
         sf_smem_outer_dim, static_cast<int>(l1_acts_sf.stride(-1))
     );
-    const auto tensor_map_l1_weights = make_tma_weights_3d_desc(l1_weights, config.block_k, config.load_block_n, config.swizzle_weights_mode);
-    const auto tensor_map_l1_weights_sf = make_tma_sf_desc(
+    DG_HOST_ASSERT(not use_trtllm_weights or (config.block_k == 128 and config.block_n == 128 and
+                                              config.load_block_n == 128 and config.swizzle_weights_mode == 128));
+    // TRT-LLM SFs: one 128-word box per 128 rows and 128 K, the native UTCCP order once the 32-row shuffle is undone
+    const auto make_trtllm_sf_desc = [&](const torch::stable::Tensor& sf, const int& n, const int& k) {
+        return trtllm::make_trtllm_fp4_sf_tma_desc(sf, false, num_experts_per_rank * n / 128, k / 128, 1, 1);
+    };
+    const auto tensor_map_l1_weights = use_trtllm_weights ?
+        trtllm::make_trtllm_mxfp4_unpacked_tma_desc(l1_weights, config.block_k, config.load_block_n) :
+        make_tma_weights_3d_desc(l1_weights, config.block_k, config.load_block_n, config.swizzle_weights_mode);
+    const auto tensor_map_l1_weights_sf = use_trtllm_weights ? make_trtllm_sf_desc(l1_weights_sf, intermediate_hidden, hidden) : make_tma_sf_desc(
         cute::UMMA::Major::MN, l1_weights_sf,
         intermediate_hidden * l1_n_factor, hidden,
         config.block_n, kGranK,
@@ -117,8 +127,10 @@ static void sm100_fp8_fp4_mega_moe_ext(
         1, 0, 0, false,
         sf_smem_outer_dim, static_cast<int>(l2_acts_sf.stride(-1))
     );
-    const auto tensor_map_l2_weights = make_tma_weights_3d_desc(l2_weights, config.block_k, config.load_block_n, config.swizzle_weights_mode);
-    const auto tensor_map_l2_weights_sf = make_tma_sf_desc(
+    const auto tensor_map_l2_weights = use_trtllm_weights ?
+        trtllm::make_trtllm_mxfp4_unpacked_tma_desc(l2_weights, config.block_k, config.load_block_n) :
+        make_tma_weights_3d_desc(l2_weights, config.block_k, config.load_block_n, config.swizzle_weights_mode);
+    const auto tensor_map_l2_weights_sf = use_trtllm_weights ? make_trtllm_sf_desc(l2_weights_sf, hidden, intermediate_hidden) : make_tma_sf_desc(
         cute::UMMA::Major::MN, l2_weights_sf,
         hidden, intermediate_hidden,
         config.block_n, kGranK,
@@ -263,7 +275,8 @@ static void __instantiate_kernel() {{
         {},
         {}, {},
         {}, {},
-        {}, {}, {}
+        {}, {}, {},
+        {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -290,7 +303,8 @@ static void __instantiate_kernel() {{
         post_expert_norm_scales != nullptr ? "true" : "false",
         to_string(l1_weights.scalar_type()),
         y.scalar_type() == torch::headeronly::ScalarType::Float ? "float" : "nv_bfloat16",
-        shared_bf16 ? "cutlass::bfloat16_t" : "cutlass::float_e4m3_t"));
+        shared_bf16 ? "cutlass::bfloat16_t" : "cutlass::float_e4m3_t",
+        use_trtllm_weights ? "true" : "false"));
 
     // Launch
     jit->launch(

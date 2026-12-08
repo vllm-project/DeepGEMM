@@ -225,15 +225,21 @@ def fp8_fp4_mega_moe(
     num_tokens_for_block_m: Optional[int] = None,
     post_expert_norm_scales: Optional[torch.Tensor] = None,
     post_expert_norm_eps: float = 0.0,
-    x_bf16: Optional[torch.Tensor] = None
+    x_bf16: Optional[torch.Tensor] = None,
+    weight_layout: str = "native"
 ) -> None:
     """Launch the default kernel, or the SM100 extension for ReLU² and per-expert output RMSNorm.
+
+    ``weight_layout="trtllm"`` (extension only) takes TRT-LLM's MXFP4 ReLU² MoE weights as is: packed E2M1
+    ``[E, N, K / 2]`` and UE8M0 ``[E, N, K / 32]`` SFs, both 32-row shuffled, the SFs block-swizzled; BF16 shared
+    experts or none.
 
     ``activation`` is ``swiglu`` (``gate * sigmoid(alpha * gate) * (up + beta)``), ``swiglustep``
     (SwiGLU with the clamp applied after SiLU, no shared experts) or ``situ`` (SM100 only).
     The recipe defaults to ``(1, 1, 128)`` on SM90 and ``(1, 1, 32)`` elsewhere. RMSNorm and FP32 ``y`` are SM100-only.
     SM90: ``num_tokens_for_block_m`` (default: this rank's tokens) picks BLOCK_M; pass one value on all ranks.
     """
+    validate_weight_layout(weight_layout)
     if getattr(sym_buffer, 'is_fp8_fp4_ext', False):
         assert activation == sym_buffer.activation, 'The launch and buffer must use the same activation'
         assert num_tokens_for_block_m is None, '`num_tokens_for_block_m` is SM90-only'
@@ -251,8 +257,9 @@ def fp8_fp4_mega_moe(
             sym_buffer.buffer, sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(), sym_buffer.num_max_tokens_per_rank,
             sym_buffer.num_experts, sym_buffer.num_topk, recipe or (1, 1, 32), activation, activation_clamp,
             fast_math, activation_alpha, activation_beta, rms_weights, rms_eps, post_expert_norm_scales,
-            post_expert_norm_eps, x_bf16)
+            post_expert_norm_eps, x_bf16, weight_layout)
     assert post_expert_norm_scales is None and x_bf16 is None, 'Use an FP8/FP4 Mega MoE extension buffer'
+    assert weight_layout == 'native', 'TRT-LLM weights need an FP8/FP4 Mega MoE extension buffer'
     _validate_activation(activation)
     if not _is_sm90(y.device):
         assert num_tokens_for_block_m is None, '`num_tokens_for_block_m` is SM90-only'

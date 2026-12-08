@@ -174,6 +174,18 @@ def _to_trtllm_block_layout(weights: torch.Tensor, is_l1: bool) -> torch.Tensor:
     return permuted.view(num_experts, n, k // 64, 64).permute(0, 2, 1, 3).contiguous()
 
 
+def _to_trtllm_mxfp4_layout(weights: torch.Tensor, exps: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    # TensorRT-LLM's MXFP4 ReLU^2 weight preparation: packed `[E, N, K / 2]` and UE8M0 `[E, N, K / 32]` with rows
+    # permuted, the SFs block-swizzled to `[N / 128][K / 128][32 rows][4 row groups][4 SFs]`
+    num_experts, n, num_sf = exps.shape
+    old_rows = torch.arange(n)
+    indices = torch.empty(n, dtype=torch.long)
+    indices[old_rows // 32 * 32 + torch.tensor(_SHUFFLE_BLOCK_32_ROW_MAP)[old_rows % 32]] = old_rows
+    indices = indices.to(weights.device)
+    exps = exps[:, indices].view(num_experts, n // 128, 4, 32, num_sf // 4, 4).permute(0, 1, 4, 3, 2, 5)
+    return weights[:, indices].contiguous(), exps.contiguous().view(num_experts, n, num_sf)
+
+
 # noinspection PyUnboundLocalVariable,PyShadowingNames
 def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     rank_idx, num_ranks, group = init_dist(local_rank, num_local_ranks)
@@ -206,7 +218,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     fp32_output = output_dtype == torch.float32
     assert not (fp32_output and is_bf16xbf16), 'FP32 output requires FP8/FP4 Mega MoE'
     use_trtllm_weights = args.weight_layout == 'trtllm'
-    assert not use_trtllm_weights or is_bf16xbf16
+    assert not use_trtllm_weights or is_bf16xbf16 or (args.mma_type == 'fp8xfp4' and is_relu2 and (num_shared_experts == 0 or shared_bf16))
     assert not (is_bf16xbf16 and (args.post_expert_norm or use_trtllm_weights)) or num_shared_experts == 0
     assert not is_fp8_ext or (arch_major == 10 and not is_bf16xbf16)
     assert not shared_bf16 or (is_relu2 and num_shared_experts > 0)
@@ -336,6 +348,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             is_fp8 = args.mma_type == 'fp8xfp8'
             ref_l1_weights = _cast_weights(l1_weights, is_fp8, 32)
             ref_l2_weights = _cast_weights(l2_weights, is_fp8, 32)
+            if use_trtllm_weights:
+                trtllm_l1_weights = _to_trtllm_mxfp4_layout(*ref_l1_weights)
+                trtllm_l2_weights = _to_trtllm_mxfp4_layout(*ref_l2_weights)
             l1_weights, l2_weights = ((w, _to_kernel_sf(w_sf)) for w, w_sf in (ref_l1_weights, ref_l2_weights))
             ref_l1_weights, ref_l2_weights = (tuple(zip(*w)) for w in (ref_l1_weights, ref_l2_weights))
             if shared_bf16:
@@ -353,7 +368,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
         transformed_l1_weights, transformed_l2_weights = (
             deep_gemm.transform_weights_for_mega_moe(l1_weights, l2_weights, activation=args.activation))
-        if use_trtllm_weights:
+        if use_trtllm_weights and is_bf16xbf16:
             trtllm_l1_weights = _to_trtllm_block_layout(l1_weights, is_l1=True)
             trtllm_l2_weights = _to_trtllm_block_layout(l2_weights, is_l1=False)
         if num_shared_experts > 0:
@@ -395,8 +410,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             activation_alpha=args.activation_alpha,
             activation_beta=args.activation_beta,
             fast_math=bool(args.fast_math))
-        if is_bf16xbf16:
+        if is_bf16xbf16 or use_trtllm_weights:
             kernel_kwargs.update(weight_layout=weight_layout)
+        if is_bf16xbf16:
             if args.post_expert_norm:
                 kernel_kwargs.update(post_expert_norm_gamma=post_expert_norm_gamma, post_expert_norm_eps=post_expert_norm_eps)
         else:
@@ -562,7 +578,7 @@ if __name__ == '__main__':
     parser.add_argument('--empty-rank', type=int, default=-1)
     parser.add_argument('--hot-routing', action='store_true', help='Route an entire batch to one expert and require ring wrap')
     parser.add_argument('--weight-layout', type=str, default='native', choices=('native', 'trtllm'),
-                        help='BF16: weights as `transform_weights_for_mega_moe` or TensorRT-LLM leaves them')
+                        help='BF16 or MXFP4 ReLU^2: weights as `transform_weights_for_mega_moe` or TensorRT-LLM leaves them')
 
     # Test settings
     parser.add_argument('--num-correctness-tests', type=int, default=None, help='Pressure test')

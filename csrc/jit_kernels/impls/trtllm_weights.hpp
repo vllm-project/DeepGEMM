@@ -7,7 +7,7 @@
 #include "runtime_utils.hpp"
 
 // Fork-only host side of the TRT-LLM MoE weight layouts (device side: `deep_gemm/layout/trtllm_weights.cuh`),
-// shared by `sm100_bf16_mega_moe_ext` and `sm100_nvfp4_mega_moe`
+// shared by `sm100_bf16_mega_moe_ext`, `sm100_nvfp4_mega_moe` and `sm100_fp8_fp4_mega_moe_ext`
 namespace deep_gemm::trtllm {
 
 // TRT-LLM BF16 weights: [num_experts, K / 64, N, 64]
@@ -66,6 +66,29 @@ static CUtensorMap make_trtllm_fp4_l2_tma_desc(
         strides, box, element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE,
         box_inner_bytes == 128 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B,
         CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+    return result;
+}
+
+// TRT-LLM MXFP4 weights, packed E2M1 `[num_experts, N, K / 2]` with every linear 32-row shuffled (ReLU^2), loaded
+// unpacked (`.b4x16_p64`) for `kind::mxf8f6f4`: map `(K, 4, 8, N / 32, E)` with a `(box_k, 4, 8, load_block_n / 32, 1)`
+// 128B-swizzled box, GMEM row `32*i3 + 8*i1 + i2` -> SMEM row `32*i3 + 4*i2 + i1`
+static CUtensorMap make_trtllm_mxfp4_unpacked_tma_desc(
+    const torch::stable::Tensor& weights, const int& box_k, const int& load_block_n) {
+    DG_HOST_ASSERT(weights.dim() == 3 and weights.is_contiguous() and weights.element_size() == 1);
+    const auto num_experts = static_cast<cuuint64_t>(weights.size(0));
+    const auto rows = static_cast<cuuint64_t>(weights.size(1));
+    const auto row_bytes = static_cast<cuuint64_t>(weights.size(2));
+    DG_HOST_ASSERT(rows % 32 == 0 and load_block_n % 32 == 0 and row_bytes % 64 == 0 and box_k == 128);
+    CUtensorMap result;
+    const cuuint64_t dims[5] = {row_bytes * 2, 4, 8, rows / 32, num_experts};
+    const cuuint64_t strides[4] = {8 * row_bytes, row_bytes, 32 * row_bytes, rows * row_bytes};
+    const cuuint32_t box[5] = {static_cast<cuuint32_t>(box_k), 4, 8, static_cast<cuuint32_t>(load_block_n / 32), 1};
+    const cuuint32_t element_strides[5] = {1, 1, 1, 1, 1};
+    DJ_CUDA_DRIVER_CHECK(deep_jit::cuda::driver::lazy_cuTensorMapEncodeTiled(
+        &result, CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B, 5, weights.mutable_data_ptr(), dims,
+        strides, box, element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE,
+        CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
     return result;
 }
 
