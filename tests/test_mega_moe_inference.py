@@ -146,6 +146,13 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     fp32_output = output_dtype == torch.float32
     assert not (fp32_output and is_bf16xbf16), 'FP32 output requires FP8/FP4 Mega MoE'
 
+    # Optionally, all ranks pick the tiles from the mean tokens per rank
+    num_tokens_for_block_m = None
+    if args.block_m_hint:
+        num_total_tokens = torch.tensor([num_tokens], device='cuda')
+        dist.all_reduce(num_total_tokens, group=group)
+        num_tokens_for_block_m = (num_total_tokens.item() + num_ranks - 1) // num_ranks
+
     # Allocate symmetric memory
     buffer = deep_gemm.get_symm_buffer_for_mega_moe_inference(
         group, num_experts,
@@ -178,7 +185,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     # Create inputs
     # noinspection PyGlobalUndefined
     def create_inputs():
-        global x, shared_x, shared_l1_x_sf, topk_idx, topk_weights, l1_weights, l2_weights
+        global x, shared_x, shared_l1_x_sf, local_shared_l1_x_sf, topk_idx, topk_weights, l1_weights, l2_weights
         global transformed_l1_weights, transformed_l2_weights, rms_weights
         global shared_l1_weights, shared_l2_weights, transformed_shared_l1_weights, transformed_shared_l2_weights
         global cumulative_local_expert_recv_stats_fused, cumulative_local_expert_recv_stats_baseline
@@ -211,13 +218,16 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         if not is_bf16xbf16:
             # FP8 path: cast inputs and weights with per-32 UE8M0 SF
             assert hidden % 128 == 0 and intermediate_hidden % 128 == 0 and shared_intermediate_hidden % 128 == 0
-            block_m = deep_gemm.get_block_m_for_mega_moe_inference(
-                num_ranks, num_experts, buffer.num_max_tokens_per_rank, num_tokens, num_topk, args.mma_type)
+            get_block_m = lambda n: deep_gemm.get_block_m_for_mega_moe_inference(
+                num_ranks, num_experts, buffer.num_max_tokens_per_rank, n, num_topk, args.mma_type)
             x_fp8, x_sf, x_sf_tma = _cast_fp8_for_mega_moe_inference(x)
             x = (x_fp8, x_sf)
             shared_x = (x_fp8, x_sf_tma)
             if num_shared_experts > 0:
-                shared_l1_x_sf = _to_shared_mega_moe_inference_sf_layout(x_sf, block_m, buffer.shared_l1_acts_sf.shape[0])
+                # The SF layout follows BLOCK_M: one for the hinted launch, one for a launch keyed on this rank's tokens
+                shared_l1_x_sf, local_shared_l1_x_sf = (
+                    _to_shared_mega_moe_inference_sf_layout(x_sf, get_block_m(n), buffer.shared_l1_acts_sf.shape[0])
+                    for n in (num_tokens if num_tokens_for_block_m is None else num_tokens_for_block_m, num_tokens))
             cast_weights = _cast_weights_to_fp8 if args.mma_type == 'fp8xfp8' else _cast_weights_to_fp4
             l1_weights = cast_weights(l1_weights)
             l2_weights = cast_weights(l2_weights)
@@ -247,26 +257,28 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # Run fused mega MoE
     # NOTES: copy x into buffer before each call because debug mode zeros the entire buffer
-    def copy_inputs_to_buffer():
+    def copy_inputs_to_buffer(with_block_m_hint: bool = True):
         if is_bf16xbf16:
             buffer.x[:num_tokens].copy_(x)
         else:
             buffer.x[:num_tokens].copy_(x[0])
             buffer.x_sf[:num_tokens].copy_(x[1])
             if num_shared_experts > 0:
-                _copy_fp8_sf(buffer.shared_l1_acts_sf, shared_l1_x_sf, num_tokens)
+                _copy_fp8_sf(buffer.shared_l1_acts_sf, shared_l1_x_sf if with_block_m_hint else local_shared_l1_x_sf,
+                             num_tokens)
         buffer.topk_idx[:num_tokens].copy_(topk_idx)
         buffer.topk_weights[:num_tokens].copy_(topk_weights)
 
-    def run_fused():
+    def run_fused(with_block_m_hint: bool = True):
         cumulative_local_expert_recv_stats_fused.copy_(initial_cumulative_local_expert_recv_stats_fused)
-        copy_inputs_to_buffer()
+        copy_inputs_to_buffer(with_block_m_hint)
 
         y = torch.empty((num_tokens, hidden), dtype=output_dtype, device='cuda')
         kernel_kwargs = dict(
             y=y, l1_weights=transformed_l1_weights, l2_weights=transformed_l2_weights,
             sym_buffer=buffer,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats_fused,
+            num_tokens_for_block_m=num_tokens_for_block_m if with_block_m_hint else None,
             activation=args.activation,
             activation_clamp=args.activation_clamp,
             activation_alpha=args.activation_alpha,
@@ -425,6 +437,15 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     else:
         create_inputs()
 
+    # The tiles only partition rows, so a launch keyed on this rank's own tokens must give a bit-identical output
+    if num_tokens_for_block_m is not None:
+        for i in range(num_correctness_tests):
+            create_inputs()
+            fused_y = run_fused()[0]
+            assert torch.equal(run_fused(with_block_m_hint=False)[0], fused_y), 'The BLOCK_M hint changes the output'
+        dist_print(f' > BLOCK_M hint: {num_correctness_tests} launch pair(s) bit-identical', once_in_node=True)
+        dist_print(once_in_node=True)
+
     # Count local received tokens
     gathered_topk_idx = uneven_all_gather(topk_idx, group=group)
     gathered_topk_idx[(gathered_topk_idx < rank_idx * num_experts_per_rank) | \
@@ -516,6 +537,8 @@ if __name__ == '__main__':
     parser.add_argument('--num-max-tokens-per-rank', type=int, default=8192, help='Number of maximum tokens per rank')
     parser.add_argument('--num-tokens', type=int, default=0, help='Number of tokens per rank (follow max minus removed if 0)')
     parser.add_argument('--num-max-removed-tokens', type=int, default=0, help='Maximum number of tokens to remove')
+    parser.add_argument('--block-m-hint', type=int, default=0, choices=(0, 1),
+                        help='Pick the tiles from the mean tokens per rank (`num_tokens_for_block_m`, 0 or 1, default: 0)')
     parser.add_argument('--hidden', type=int, default=7168, help='Hidden size')
     parser.add_argument('--intermediate-hidden', type=int, default=3072, help='Intermediate hidden size')
     parser.add_argument('--num-shared-experts', type=int, default=1, help='Number of shared experts (use 0 to disable)')

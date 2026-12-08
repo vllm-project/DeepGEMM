@@ -71,7 +71,9 @@ by `NVFP4SymmBuffer`; `M` comes from the output tensor. Shared SF row packing de
 on `get_block_m_for_nvfp4_mega_moe(...)`. For logical row `r`, with `i = r % block_m`,
 the physical row is
 `(r // block_m) * align(block_m, 128) + (i // 128) * 128 + (i % 32) * 4 + (i % 128) // 32`.
-Repack shared input SF if the selected block M changes.
+Repack shared input SF if the selected block M changes. With `num_tokens_for_block_m` (for example the mean tokens
+per rank under data-parallel attention), the kernel config follows that count instead of `M`, so the packing must
+use `get_block_m_for_nvfp4_mega_moe` of the same value.
 
 Routed weights are pairs `(packed_values, packed_scales)` with logical shapes
 `[local_experts, 2*I, H]` and `[local_experts, H, I]`. Values have half the

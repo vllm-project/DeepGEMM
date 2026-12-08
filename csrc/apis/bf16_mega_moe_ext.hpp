@@ -48,10 +48,14 @@ static void bf16_mega_moe_ext(
     const float& activation_alpha,
     const float& activation_beta,
     const std::optional<torch::stable::Tensor>& post_expert_norm_gamma_opt,
-    const float& post_expert_norm_eps
+    const float& post_expert_norm_eps,
+    const std::optional<int64_t>& num_tokens_for_block_m
 ) {
     // Config checks
     const auto num_tokens = static_cast<int>(y.size(0));
+    // One count on all ranks (e.g. the mean tokens per rank) picks the tiles: every rank receives the others' tokens
+    const auto block_m_num_tokens = checked_int(num_tokens_for_block_m.value_or(num_tokens));
+    DG_HOST_ASSERT(0 <= block_m_num_tokens and block_m_num_tokens <= num_max_tokens_per_rank);
     DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep");
     DG_HOST_ASSERT(shared_l1_weights_opt.has_value() == shared_l2_weights_opt.has_value());
 
@@ -169,7 +173,7 @@ static void bf16_mega_moe_ext(
                             rank_idx, num_max_tokens_per_rank,
                             num_experts_per_rank,
                             num_shared_experts,
-                            num_tokens, num_topk,
+                            num_tokens, block_m_num_tokens, num_topk,
                             hidden, intermediate_hidden,
                             activation_clamp, activation == "swiglustep", activation_alpha, activation_beta,
                             fast_math,
@@ -215,7 +219,8 @@ static void bf16_mega_moe_ext(
     const double& activation_beta,
     const std::optional<torch::stable::Tensor>& post_expert_norm_gamma_opt,
     const double& post_expert_norm_eps,
-    const std::string& weight_layout) {
+    const std::string& weight_layout,
+    const std::optional<int64_t>& num_tokens_for_block_m) {
     DG_HOST_ASSERT(weight_layout == "native" or weight_layout == "trtllm");
     const auto launch = weight_layout == "trtllm" ?
         &mega_moe::inference::ext::bf16_mega_moe_ext<true> : &mega_moe::inference::ext::bf16_mega_moe_ext<false>;
@@ -227,14 +232,14 @@ static void bf16_mega_moe_ext(
         activation_clamp_opt.has_value() ? std::optional<float>(static_cast<float>(activation_clamp_opt.value())) : std::nullopt,
         fast_math,
         static_cast<float>(activation_alpha), static_cast<float>(activation_beta),
-        post_expert_norm_gamma_opt, static_cast<float>(post_expert_norm_eps));
+        post_expert_norm_gamma_opt, static_cast<float>(post_expert_norm_eps), num_tokens_for_block_m);
 }
 
 } // namespace deep_gemm::torch_registration
 
 STABLE_TORCH_LIBRARY_FRAGMENT(deep_gemm, m) {
     m.def("get_symm_buffer_ext_bytes_for_bf16_mega_moe(int num_max_tokens_per_rank, int num_topk, int hidden) -> int");
-    m.def("bf16_mega_moe_ext(Tensor(a!) y, Tensor l1_weights, Tensor l2_weights, Tensor? shared_l1_weights_opt, Tensor? shared_l2_weights_opt, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, Tensor? post_expert_norm_gamma_opt, float post_expert_norm_eps, str weight_layout) -> ()");
+    m.def("bf16_mega_moe_ext(Tensor(a!) y, Tensor l1_weights, Tensor l2_weights, Tensor? shared_l1_weights_opt, Tensor? shared_l2_weights_opt, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, Tensor? post_expert_norm_gamma_opt, float post_expert_norm_eps, str weight_layout, int? num_tokens_for_block_m=None) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(deep_gemm, CompositeExplicitAutograd, m) {

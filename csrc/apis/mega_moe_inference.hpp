@@ -316,13 +316,17 @@ static void fp8_fp4_mega_moe_inference(
     const std::optional<torch::stable::Tensor>& rms_weights,
     const std::optional<float>& rms_eps,
     const float& activation_alpha,
-    const float& activation_beta
+    const float& activation_beta,
+    const std::optional<int>& num_tokens_for_block_m
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
 
     // Config checks
     const auto num_tokens = static_cast<int>(y.size(0));
+    // One count on all ranks (e.g. the mean tokens per rank) picks the tiles: every rank receives the others' tokens
+    const auto block_m_num_tokens = num_tokens_for_block_m.value_or(num_tokens);
+    DG_HOST_ASSERT(0 <= block_m_num_tokens and block_m_num_tokens <= num_max_tokens_per_rank);
     const auto [rm, rn, rk] = recipe;
     DG_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
     DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep" or activation == "situ");
@@ -441,7 +445,7 @@ static void fp8_fp4_mega_moe_inference(
             rank_idx, num_max_tokens_per_rank,
             num_experts_per_rank,
             num_shared_experts,
-            num_tokens, num_topk,
+            num_tokens, block_m_num_tokens, num_topk,
             hidden, intermediate_hidden,
             activation, activation_clamp, activation_alpha, activation_beta,
             fast_math, rms_weights, rms_eps.value_or(0.0f)
@@ -471,10 +475,14 @@ static void bf16_mega_moe_inference(
     const std::optional<float>& activation_clamp_opt,
     const bool& fast_math,
     const float& activation_alpha,
-    const float& activation_beta
+    const float& activation_beta,
+    const std::optional<int>& num_tokens_for_block_m
 ) {
     // Config checks
     const auto num_tokens = static_cast<int>(y.size(0));
+    // One count on all ranks (e.g. the mean tokens per rank) picks the tiles: every rank receives the others' tokens
+    const auto block_m_num_tokens = num_tokens_for_block_m.value_or(num_tokens);
+    DG_HOST_ASSERT(0 <= block_m_num_tokens and block_m_num_tokens <= num_max_tokens_per_rank);
     DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep");
     DG_HOST_ASSERT(shared_l1_weights_opt.has_value() == shared_l2_weights_opt.has_value());
 
@@ -560,7 +568,7 @@ static void bf16_mega_moe_inference(
             rank_idx, num_max_tokens_per_rank,
             num_experts_per_rank,
             num_shared_experts,
-            num_tokens, num_topk,
+            num_tokens, block_m_num_tokens, num_topk,
             hidden, intermediate_hidden,
             activation_clamp, activation == "swiglustep", activation_alpha, activation_beta,
             fast_math
@@ -592,6 +600,10 @@ static std::optional<std::tuple<torch::stable::Tensor, torch::stable::Tensor>> m
 
 static std::optional<float> to_optional_float(const std::optional<double>& value) {
     return value.has_value() ? std::optional<float>(static_cast<float>(value.value())) : std::nullopt;
+}
+
+static std::optional<int> to_optional_int(const std::optional<int64_t>& value) {
+    return value.has_value() ? std::optional<int>(mega_moe::inference::checked_int(value.value())) : std::nullopt;
 }
 
 static int64_t get_token_alignment_for_mega_moe_inference() {
@@ -642,7 +654,8 @@ static void fp8_fp4_mega_moe_inference(
     const std::optional<torch::stable::Tensor>& rms_weights,
     const std::optional<double>& rms_eps,
     const double& activation_alpha,
-    const double& activation_beta) {
+    const double& activation_beta,
+    const std::optional<int64_t>& num_tokens_for_block_m) {
     DG_HOST_ASSERT(recipe.size() == 3);
     mega_moe::inference::fp8_fp4_mega_moe_inference(
         y, {l1_weights, l1_weights_sf}, {l2_weights, l2_weights_sf},
@@ -655,7 +668,8 @@ static void fp8_fp4_mega_moe_inference(
          mega_moe::inference::checked_int(recipe[2])},
         activation, to_optional_float(activation_clamp_opt), fast_math,
         rms_weights, to_optional_float(rms_eps),
-        static_cast<float>(activation_alpha), static_cast<float>(activation_beta));
+        static_cast<float>(activation_alpha), static_cast<float>(activation_beta),
+        to_optional_int(num_tokens_for_block_m));
 }
 
 static void bf16_mega_moe_inference(
@@ -672,14 +686,16 @@ static void bf16_mega_moe_inference(
     const std::optional<double>& activation_clamp_opt,
     const bool& fast_math,
     const double& activation_alpha,
-    const double& activation_beta) {
+    const double& activation_beta,
+    const std::optional<int64_t>& num_tokens_for_block_m) {
     mega_moe::inference::bf16_mega_moe_inference(
         y, l1_weights, l2_weights, shared_l1_weights_opt, shared_l2_weights_opt,
         cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs,
         mega_moe::inference::checked_int(rank_idx), mega_moe::inference::checked_int(num_max_tokens_per_rank),
         mega_moe::inference::checked_int(num_experts), mega_moe::inference::checked_int(num_topk),
         activation, to_optional_float(activation_clamp_opt), fast_math,
-        static_cast<float>(activation_alpha), static_cast<float>(activation_beta));
+        static_cast<float>(activation_alpha), static_cast<float>(activation_beta),
+        to_optional_int(num_tokens_for_block_m));
 }
 
 } // namespace deep_gemm::torch_registration
@@ -689,8 +705,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(deep_gemm, m) {
     m.def("get_block_m_for_mega_moe_inference(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_tokens, int num_topk, str mma_type) -> int");
     m.def("get_symm_buffer_size_for_mega_moe_inference(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, str mma_type, str activation, int num_shared_experts=0) -> (int, int[])");
     m.def("_slice_symm_buffer_for_mega_moe_inference(Tensor(a) buffer, int[] layout_info) -> (Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a))");
-    m.def("fp8_fp4_mega_moe_inference(Tensor(a!) y, Tensor l1_weights, Tensor l1_weights_sf, Tensor l2_weights, Tensor l2_weights_sf, Tensor? shared_l1_weights, Tensor? shared_l1_weights_sf, Tensor? shared_l2_weights, Tensor? shared_l2_weights_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, Tensor? rms_weights, float? rms_eps, float activation_alpha, float activation_beta) -> ()");
-    m.def("bf16_mega_moe_inference(Tensor(a!) y, Tensor l1_weights, Tensor l2_weights, Tensor? shared_l1_weights_opt, Tensor? shared_l2_weights_opt, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta) -> ()");
+    m.def("fp8_fp4_mega_moe_inference(Tensor(a!) y, Tensor l1_weights, Tensor l1_weights_sf, Tensor l2_weights, Tensor l2_weights_sf, Tensor? shared_l1_weights, Tensor? shared_l1_weights_sf, Tensor? shared_l2_weights, Tensor? shared_l2_weights_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, Tensor? rms_weights, float? rms_eps, float activation_alpha, float activation_beta, int? num_tokens_for_block_m=None) -> ()");
+    m.def("bf16_mega_moe_inference(Tensor(a!) y, Tensor l1_weights, Tensor l2_weights, Tensor? shared_l1_weights_opt, Tensor? shared_l2_weights_opt, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, int? num_tokens_for_block_m=None) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(deep_gemm, CompositeExplicitAutograd, m) {

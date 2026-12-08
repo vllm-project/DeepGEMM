@@ -321,13 +321,17 @@ static void nvfp4_mega_moe(
     const std::optional<torch::stable::Tensor>& l2_alpha_opt,
     const float& l2_activation_scale,
     const bool& use_x_scales,
-    const std::string& activation
+    const std::string& activation,
+    const std::optional<int64_t>& num_tokens_for_block_m
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
 
     // Config checks
     const auto num_tokens = static_cast<int>(y.size(0));
+    // One count on all ranks (e.g. the mean tokens per rank) picks the tiles: every rank receives the others' tokens
+    const auto block_m_num_tokens = checked_int(num_tokens_for_block_m.value_or(num_tokens));
+    DG_HOST_ASSERT(0 <= block_m_num_tokens and block_m_num_tokens <= num_max_tokens_per_rank);
     DG_HOST_ASSERT(std::isfinite(l2_activation_scale) and l2_activation_scale > 0);
     DG_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == shared_l2_weights_tuple_opt.has_value());
 
@@ -455,7 +459,7 @@ static void nvfp4_mega_moe(
                    rank_idx, num_max_tokens_per_rank,
                    num_experts_per_rank,
                    num_shared_experts,
-                   num_tokens, num_topk,
+                   num_tokens, block_m_num_tokens, num_topk,
                    hidden, intermediate_hidden,
                    activation_clamp, activation == "swiglustep", activation_alpha, activation_beta, fast_math,
                    l1_alpha_opt.has_value() ? l1_alpha_opt->const_data_ptr<float>() : nullptr, 1,
@@ -494,13 +498,17 @@ static void fp4_fp4_mega_moe(
     const std::optional<torch::stable::Tensor>& l2_alphas_opt,
     const std::optional<torch::stable::Tensor>& a2_scales_opt,
     const std::optional<torch::stable::Tensor>& post_expert_norm_gamma_opt,
-    const float& post_expert_norm_eps
+    const float& post_expert_norm_eps,
+    const std::optional<int64_t>& num_tokens_for_block_m
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
 
     // Config checks
     const auto num_tokens = static_cast<int>(y.size(0));
+    // One count on all ranks (e.g. the mean tokens per rank) picks the tiles: every rank receives the others' tokens
+    const auto block_m_num_tokens = checked_int(num_tokens_for_block_m.value_or(num_tokens));
+    DG_HOST_ASSERT(0 <= block_m_num_tokens and block_m_num_tokens <= num_max_tokens_per_rank);
     const auto [rm, rn, rk] = recipe;
     DG_HOST_ASSERT(rm == 1 and rn == 1 and rk == 16);
     DG_HOST_ASSERT(activation == "swiglu");
@@ -646,7 +654,7 @@ static void fp4_fp4_mega_moe(
                    rank_idx, num_max_tokens_per_rank,
                    num_experts_per_rank,
                    num_shared_experts,
-                   num_tokens, num_topk,
+                   num_tokens, block_m_num_tokens, num_topk,
                    hidden, intermediate_hidden,
                    activation_clamp, false, 1.0f, 0.0f, fast_math,
                    l1_alphas_ptr, 2, l2_alphas_ptr,
@@ -722,7 +730,8 @@ static void nvfp4_mega_moe(
     double activation_alpha, double activation_beta,
     const std::optional<torch::stable::Tensor>& l1_alpha,
     const std::optional<torch::stable::Tensor>& l2_alpha,
-    double l2_activation_scale, bool use_x_scales, const std::string& activation) {
+    double l2_activation_scale, bool use_x_scales, const std::string& activation,
+    const std::optional<int64_t>& num_tokens_for_block_m) {
     DG_HOST_ASSERT(shared_l1_weights.has_value() == shared_l2_weights.has_value());
     std::optional<std::tuple<torch::stable::Tensor, std::optional<torch::stable::Tensor>>> shared_l1;
     std::optional<std::tuple<torch::stable::Tensor, std::optional<torch::stable::Tensor>>> shared_l2;
@@ -742,7 +751,7 @@ static void nvfp4_mega_moe(
             : std::nullopt,
         fast_math, static_cast<float>(activation_alpha),
         static_cast<float>(activation_beta), l1_alpha, l2_alpha,
-        static_cast<float>(l2_activation_scale), use_x_scales, activation);
+        static_cast<float>(l2_activation_scale), use_x_scales, activation, num_tokens_for_block_m);
 }
 
 static std::tuple<int64_t, std::vector<int64_t>> get_symm_buffer_size_for_fp4_fp4_mega_moe(
@@ -774,7 +783,8 @@ static void fp4_fp4_mega_moe(
     const std::optional<torch::stable::Tensor>& a2_scales_opt,
     const std::optional<torch::stable::Tensor>& post_expert_norm_gamma_opt,
     double post_expert_norm_eps,
-    const std::string& weight_layout) {
+    const std::string& weight_layout,
+    const std::optional<int64_t>& num_tokens_for_block_m) {
     DG_HOST_ASSERT(recipe.size() == 3);
     DG_HOST_ASSERT(weight_layout == "native" or weight_layout == "trtllm");
     const auto launch = weight_layout == "trtllm" ?
@@ -792,7 +802,7 @@ static void fp4_fp4_mega_moe(
             ? std::optional<float>(static_cast<float>(*activation_clamp_opt))
             : std::nullopt,
         fast_math, l1_alphas_opt, l2_alphas_opt, a2_scales_opt,
-        post_expert_norm_gamma_opt, static_cast<float>(post_expert_norm_eps));
+        post_expert_norm_gamma_opt, static_cast<float>(post_expert_norm_eps), num_tokens_for_block_m);
 }
 
 } // namespace deep_gemm::torch_registration
@@ -804,8 +814,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(deep_gemm, m) {
     m.def("_slice_symm_buffer_for_nvfp4_mega_moe(Tensor(a) buffer, int[] layout_info) -> (Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a))");
     m.def("get_block_m_for_fp4_fp4_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_tokens, int num_topk) -> int");
     m.def("get_symm_buffer_size_for_fp4_fp4_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, int num_shared_experts=0) -> (int, int[])");
-    m.def("fp4_fp4_mega_moe(Tensor(a!) y, Tensor l1_weights_tuple, Tensor l1_weights_tuple_sf, Tensor l2_weights_tuple, Tensor l2_weights_tuple_sf, Tensor? shared_l1_weights_opt, Tensor? shared_l2_weights_opt, Tensor? x_bf16_opt, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, Tensor? l1_alphas_opt, Tensor? l2_alphas_opt, Tensor? a2_scales_opt, Tensor? post_expert_norm_gamma_opt, float post_expert_norm_eps, str weight_layout) -> ()");
-    m.def("nvfp4_mega_moe(Tensor(a!) y, Tensor l1_weights_tuple, Tensor l1_weights_tuple_sf, Tensor l2_weights_tuple, Tensor l2_weights_tuple_sf, Tensor? shared_l1_weights_tuple_opt, Tensor? shared_l1_weights_tuple_opt_sf, Tensor? shared_l2_weights_tuple_opt, Tensor? shared_l2_weights_tuple_opt_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, Tensor? l1_alpha=None, Tensor? l2_alpha=None, float l2_activation_scale=1.0, bool use_x_scales=False, str activation='swiglu') -> ()");
+    m.def("fp4_fp4_mega_moe(Tensor(a!) y, Tensor l1_weights_tuple, Tensor l1_weights_tuple_sf, Tensor l2_weights_tuple, Tensor l2_weights_tuple_sf, Tensor? shared_l1_weights_opt, Tensor? shared_l2_weights_opt, Tensor? x_bf16_opt, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, Tensor? l1_alphas_opt, Tensor? l2_alphas_opt, Tensor? a2_scales_opt, Tensor? post_expert_norm_gamma_opt, float post_expert_norm_eps, str weight_layout, int? num_tokens_for_block_m=None) -> ()");
+    m.def("nvfp4_mega_moe(Tensor(a!) y, Tensor l1_weights_tuple, Tensor l1_weights_tuple_sf, Tensor l2_weights_tuple, Tensor l2_weights_tuple_sf, Tensor? shared_l1_weights_tuple_opt, Tensor? shared_l1_weights_tuple_opt_sf, Tensor? shared_l2_weights_tuple_opt, Tensor? shared_l2_weights_tuple_opt_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, Tensor? l1_alpha=None, Tensor? l2_alpha=None, float l2_activation_scale=1.0, bool use_x_scales=False, str activation='swiglu', int? num_tokens_for_block_m=None) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(deep_gemm, CompositeExplicitAutograd, m) {
