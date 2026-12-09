@@ -361,10 +361,12 @@ static void bf16_nvfp4_mega_moe(
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
     const auto num_tokens = static_cast<int>(y.size(0));
+    const auto block_m_num_tokens = checked_int(num_tokens_for_block_m.value_or(num_tokens));
     DG_HOST_ASSERT(jit->device.get_arch_major() == 9);
     DG_HOST_ASSERT(activation == "swiglu" or activation == "situ");
+    DG_HOST_ASSERT(std::isfinite(activation_alpha) and std::isfinite(activation_beta));
     if (activation == "situ")
-        DG_HOST_ASSERT(activation_alpha >= 0 and activation_beta >= 0);
+        DG_HOST_ASSERT(activation_alpha > 0 and activation_beta >= 0);
 
     // Tensor checks
     const auto [num_experts_per_rank, intermediate_hidden_2, hidden] = check_weights_layout_3d(l1_weights);
@@ -372,9 +374,12 @@ static void bf16_nvfp4_mega_moe(
     DG_HOST_ASSERT(l1_weights.scalar_type() == kPackedFP4 and l2_weights.scalar_type() == kPackedFP4);
     DG_HOST_ASSERT(not is_localized(l1_weights) and not is_localized(l2_weights));
     DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
+    DG_HOST_ASSERT(0 <= block_m_num_tokens and block_m_num_tokens <= num_max_tokens_per_rank);
     DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_);
     DG_HOST_ASSERT(hidden == hidden_);
     DG_HOST_ASSERT(intermediate_hidden_2 == 2 * intermediate_hidden);
+    DG_HOST_ASSERT(y.scalar_type() == torch::headeronly::ScalarType::BFloat16 and y.is_contiguous());
+    DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(y.data_ptr()) % 16 == 0);
     const auto check_sf = [&](const torch::stable::Tensor& sf, const int& shape_n, const int& shape_k) {
         DG_HOST_ASSERT(sf.scalar_type() == torch::headeronly::ScalarType::Int and sf.is_contiguous());
         DG_HOST_ASSERT(sf.numel() == static_cast<int64_t>(num_experts_per_rank) * (shape_k / 128) * shape_n * 2);
@@ -420,7 +425,7 @@ static void bf16_nvfp4_mega_moe(
                           rank_idx, num_max_tokens_per_rank,
                           num_experts_per_rank,
                           0,
-                          num_tokens, checked_int(num_tokens_for_block_m.value_or(num_tokens)), num_topk,
+                          num_tokens, block_m_num_tokens, num_topk,
                           hidden, intermediate_hidden,
                           std::numeric_limits<float>::infinity(), false, activation_alpha, activation_beta, false,
                           false,

@@ -22,7 +22,7 @@ def _dequant(w: torch.Tensor, sf: torch.Tensor, gs: torch.Tensor) -> torch.Tenso
 
 def _activation(gate: torch.Tensor, up: torch.Tensor, activation: str, alpha: float, beta: float) -> torch.Tensor:
     if activation == 'situ':
-        softcap = lambda x, cap: cap * torch.tanh(x / cap)
+        softcap = lambda x, cap: cap * torch.tanh(x / cap) if cap > 0 else x
         return softcap(gate, alpha) * torch.sigmoid(gate) * softcap(up, beta)
     return gate * torch.sigmoid(alpha * gate) * (up + beta)
 
@@ -136,6 +136,18 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             for num_tokens in (mid_tokens, max_tokens, mid_tokens, token_counts[0], max_tokens, token_counts[0]):
                 assert torch.equal(run(num_tokens, topk_idx, kwargs), outputs[num_tokens]), f'{name}: {num_tokens} tokens differ after a switch'
             dist_print(f' > {name}: every batch equals the prefix of the largest, also after switching instances')
+
+    for bad, cond in ((dict(activation_alpha=0.0), 'activation_alpha > 0'), (dict(activation_alpha=float('inf')), 'isfinite'),
+                      (dict(num_tokens_for_block_m=-1), '0 <= block_m_num_tokens')):
+        try:
+            run(1, routings['random'], dict(situ, **bad))
+        except RuntimeError as error:
+            assert cond in str(error), str(error)
+        else:
+            raise AssertionError(f'SiTU with {bad} must be rejected')
+    uncapped = dict(situ, activation_beta=0.0)
+    diff = check_reference(run(max_tokens, routings['random'], uncapped), max_tokens, routings['random'], uncapped, 'uncapped up')
+    dist_print(f' > situ, {max_tokens} tokens, uncapped up: rel-L2 {diff:.5f}; zero gate cap, infinite cap and negative BLOCK_M tokens rejected')
 
     # The last forced BLOCK_M 16 launch with 3 math warpgroups and the first without, with the most pool blocks
     for num_tokens in (t for t in (last_no_reuse, last_no_reuse + 1) if t <= max_tokens and num_ranks == 1 and num_experts <= 128):
