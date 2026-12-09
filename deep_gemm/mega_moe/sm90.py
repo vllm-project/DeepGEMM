@@ -89,6 +89,12 @@ def clamp_fp4_exponent_span_for_sm90_mega_moe(w: torch.Tensor, sf: torch.Tensor)
     return new_w, sf.clone().copy_(new_exps)
 
 
+def transform_fp4_weights_for_sm90_mega_moe(w: torch.Tensor, sf: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    # Packed FP4 weights and their packed UE8M0 SF to the SM90 kernel layout (before any gate/up interleave)
+    w, sf = clamp_fp4_exponent_span_for_sm90_mega_moe(w, sf)
+    return relayout_fp4_weights_for_sm90_mega_moe(w), transform_fp4_sf_for_sm90_mega_moe(sf, w)
+
+
 def transform_fp4_sf_for_sm90_mega_moe(sf: torch.Tensor, w: Optional[torch.Tensor] = None) -> torch.Tensor:
     # Per row, the base `max(e) - 6` in bits 7..0 of every SF word, and the 4 per-32 table shifts `e - base + 5` in bits 31..16
     # All-zero groups of `w` (packed) or, without `w`, all-zero SF words are exempt; rows with a maximum below 7 get a zero scale
