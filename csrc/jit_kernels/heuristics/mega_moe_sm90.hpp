@@ -98,10 +98,10 @@ static bool is_sm90_nvfp4_3wg_possible(const int& num_ranks, const int& num_expe
 }
 
 // With ping-pong, 3 math warpgroups need a launch that cannot reuse the ring (see the kernel's `kNumRingBlocks` assert)
-// Cooperative at BLOCK_N 192, their longer tasks pay off from `kNumMinCoopL1Waves` waves of L1 tasks, and the ring must hold the live pool blocks
+// Cooperative at BLOCK_N 192, the ring must hold the live pool blocks
 static int get_num_sm90_math_warpgroups(const int& num_ranks, const int& num_experts_per_rank, const int& num_tokens, const int& num_topk,
                                         const int& block_m, const int& num_ring_tokens, const bool& routed_nvfp4, const bool& pingpong,
-                                        const int& num_tile_tokens, const int& hidden, const int& intermediate_hidden) {
+                                        const int& hidden, const int& intermediate_hidden) {
     if (not routed_nvfp4 or not is_sm90_nvfp4_3wg_possible(num_ranks, num_experts_per_rank))
         return 2;
     const int num_routed_tokens = num_tokens * std::min(num_topk, num_experts_per_rank);
@@ -110,11 +110,9 @@ static int get_num_sm90_math_warpgroups(const int& num_ranks, const int& num_exp
         return num_max_pool_blocks <= num_ring_tokens / block_m ? 3 : 2;
     if (block_m > 64 or hidden % 384 != 0 or intermediate_hidden % 192 != 0)
         return 2;
-    constexpr int kNumMinCoopL1Waves = 2;
     const int num_sms = get_num_sms_for_mega_moe();
-    const int num_expected_l1_tasks = std::min(num_experts_per_rank, num_tile_tokens * num_topk) * (intermediate_hidden * 2 / 192);
     const int num_live_pool_blocks = sched::get_num_max_live_pool_blocks(num_max_pool_blocks, num_sms, hidden, intermediate_hidden, 1, 192);
-    return num_expected_l1_tasks >= kNumMinCoopL1Waves * num_sms and num_live_pool_blocks <= num_ring_tokens / block_m ? 3 : 2;
+    return num_live_pool_blocks <= num_ring_tokens / block_m ? 3 : 2;
 }
 
 static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
@@ -330,7 +328,7 @@ static MegaMoEConfig get_mega_moe_config(
     const bool pingpong = is_sm90 and block_m <= 64 and (routed_nvfp4 ? block_n_2wg == 64 : num_experts_per_rank <= 64);
     const int num_math_warpgroups = is_sm90 ? get_num_sm90_math_warpgroups(
         num_ranks, num_experts_per_rank, num_launch_tokens, num_topk, block_m, num_ring_tokens, routed_nvfp4, pingpong,
-        num_tokens, hidden, intermediate_hidden) : 0;
+        hidden, intermediate_hidden) : 0;
     const int block_n = num_math_warpgroups == 3 and not pingpong ? 192 : block_n_2wg;
     const int num_epilogue_threads = is_sm90 ? 128 * num_math_warpgroups : num_block_epilogue_threads;
     const int load_block_m = is_sm90 ? (routed_nvfp4 ? std::min(block_m, static_cast<int>(layout::kNumSM90NVFP4TokenGroupRows)) : block_m) : block_m / 2;
