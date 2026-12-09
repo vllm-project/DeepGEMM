@@ -1357,7 +1357,7 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
                 }
             } else {
             // Normal epilogue (non-split-K)
-            epilogue.apply_values(*reinterpret_cast<uint32_t(*)[kAccumPerWarp]>(accum));
+            epilogue.template apply_values<false>(*reinterpret_cast<uint32_t(*)[kAccumPerWarp]>(accum), 0);
             constexpr bool kEpilogueGroupOffset = not is_m_grouped_contiguous(kGemmType);
             const uint32_t m_base = scheduler.template get_global_idx<kEpilogueGroupOffset>(
                 kGemmType == GemmType::MGroupedMasked ? shape_cd_m : shape_m, BLOCK_M, m_block_idx);
