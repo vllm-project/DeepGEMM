@@ -7,6 +7,7 @@ top-k slots in order, in FP32.
 """
 import argparse
 import random
+import statistics
 import torch
 import torch.distributed as dist
 from typing import Tuple
@@ -560,6 +561,44 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         dist_print('CUDA graph replay with changing expert IDs passed', once_in_node=True)
     dist_print(once_in_node=True)
 
+    if args.bench_kimi_situ:
+        copy_inputs_to_buffer(True)
+        for n in (1, 16, 128, 256, num_tokens):
+            y = torch.empty((n, hidden), device='cuda', dtype=output_dtype)
+
+            def launch_situ():
+                deep_gemm.fp8_fp4_mega_moe(y=y, l1_weights=transformed_l1_weights, l2_weights=transformed_l2_weights,
+                                          sym_buffer=buffer, num_tokens_for_block_m=n, activation='situ',
+                                          activation_alpha=args.activation_alpha, activation_beta=args.activation_beta,
+                                          fast_math=True)
+
+            for _ in range(4):
+                launch_situ()
+            expected = y.clone()
+            graph = torch.cuda.CUDAGraph()
+            launches_per_sample = 16
+            with torch.cuda.graph(graph):
+                for _ in range(launches_per_sample):
+                    launch_situ()
+            graph.replay()
+            assert torch.equal(y, expected), 'SiTU graph replay differs from eager'
+
+            start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+            samples = []
+            for _ in range(16):
+                dist.barrier(group=group)
+                torch.cuda.synchronize()
+                start.record()
+                graph.replay()
+                end.record()
+                end.synchronize()
+                samples.append(start.elapsed_time(end) / launches_per_sample)
+            # Each replay ends when the slowest EP rank finishes.
+            times = torch.tensor(samples, device='cuda')
+            dist.all_reduce(times, op=dist.ReduceOp.MAX, group=group)
+            dist_print(f'SiTU: tokens/rank={n} BLOCK_M={get_block_m(n)} median_ms={statistics.median(times.tolist()):.4f}',
+                       once_in_node=True)
+
     # Exit
     dist.barrier()
     buffer.destroy()
@@ -610,8 +649,12 @@ if __name__ == '__main__':
     parser.add_argument('--local-rank-idx', type=int, default=None, help='Run as single process with this local rank')
     parser.add_argument('--kimi-situ', action='store_true',
                         help='Exercise Kimi latent routed experts with 112 local experts per rank (default EP8)')
+    parser.add_argument('--bench-kimi-situ', action='store_true',
+                        help='Run the Kimi SiTU numeric preset, then measure CUDA graph latency at five token counts')
     args = parser.parse_args()
-    if args.kimi_situ:
+    if args.bench_kimi_situ and args.num_correctness_tests is not None and args.num_correctness_tests < 1:
+        parser.error('--bench-kimi-situ requires at least one correctness iteration to prepare inputs')
+    if args.kimi_situ or args.bench_kimi_situ:
         args.activation, args.activation_alpha, args.activation_beta = 'situ', 4.0, 25.0
         args.hidden, args.intermediate_hidden = 3584, 3072
         args.num_topk, args.num_experts, args.num_shared_experts = 16, 112 * args.num_processes, 0
