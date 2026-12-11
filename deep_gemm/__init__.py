@@ -97,6 +97,7 @@ from .mega_moe import (
 from .mega_moe.compat import *
 # Fork: the legacy names pick a kernel per call, see `AI/mega-moe-fork.md`
 from .mega_moe.ext import *
+from .mega.nvfp4_sm90 import bf16_nvfp4_mega_moe, transform_nvfp4_weights_for_sm90_mega_moe
 from .mega_moe.nvfp4 import NVFP4SymmBuffer, nvfp4_mega_moe, FP4SymmBuffer
 from .mega_moe.sm90 import (
     requantize_fp8_weights_for_sm90_mega_moe,
