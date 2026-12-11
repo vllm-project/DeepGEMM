@@ -31,16 +31,10 @@ CUTLASS_HOST_DEVICE constexpr T get_num_max_pool_tokens(T num_ranks, T num_max_t
         static_cast<T>(kLCMCandidateBlockM));
 }
 
-// SF pool capacity: all experts share a contiguous SF region, sized by pool blocks × SF_BLOCK_M
-template <typename T>
-CUTLASS_HOST_DEVICE constexpr T get_num_sf_ring_tokens(T num_ring_tokens, T block_m) {
-    return (num_ring_tokens / block_m) * math::constexpr_align(block_m, static_cast<T>(128));
-}
-
-// Shared L2 input SF capacity: worst-case aligned SF pages over all candidate BLOCK_M.
+// Shared activation SF uses contiguous token rows, padded for the largest SM90 M tile.
 template <typename T>
 CUTLASS_HOST_DEVICE constexpr T get_num_max_shared_sf_tokens(const T& num_max_tokens_per_rank) {
-    return math::constexpr_ceil_div<T>(num_max_tokens_per_rank, kMinCandidateBlockM) * 128;
+    return math::constexpr_align(num_max_tokens_per_rank, static_cast<T>(128));
 }
 
 // Per-token source metadata for combine write-back
