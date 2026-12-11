@@ -3,7 +3,7 @@
 ``deep_gemm.{SymmBuffer, get_symm_buffer_for_mega_moe, get_block_m_for_mega_moe, transform_weights_for_mega_moe,
 fp8_fp4_mega_moe, bf16_mega_moe, fp4_fp4_mega_moe}`` keep the signatures vLLM uses, and pick a kernel per call:
 
-- SM90: the SM90 kernel (``sm90_fp8_fp4_mega_moe``) on its frozen layout
+- SM90: the SM90 kernel (``sm90_fp8_fp4_mega_moe``) with contiguous activation SF rows
 - ``mma_type='fp4xfp4'``: the NVFP4 kernel (``mega_moe.nvfp4``)
 - BF16: the fork BF16 kernel (``sm100_bf16_mega_moe_ext``), whose barrier-free dispatch upstream's lacks
 - SM100 FP8/FP4 with ReLU² or per-expert output norm: the fork FP8/FP4 kernel
@@ -59,6 +59,10 @@ class SymmBuffer(MegaMoEInferenceSymmetricBuffer):
     The layout is upstream's, sized for the kernel the legacy names pick: the SM90 layout on SM90, room for the
     post-expert norm partials for ``bf16xbf16``, and ``FP4SymmBuffer`` (the NVFP4 kernel's) for ``fp4xfp4``.
     Every layout starts with the shared workspace, so buffers can alias one allocation with ``base=``.
+
+    On SM90, activation SF views have one FP32 value per token and 128 channels, with consecutive token rows.
+    Fill shared input scales with ``shared_l1_acts_sf[:num_tokens].copy_(x_sf[:num_tokens])``; no UTCCP transpose
+    or per-block row padding is required. Weight SF layouts are unchanged.
     """
 
     def __new__(cls, group: dist.ProcessGroup,
@@ -238,8 +242,8 @@ def fp8_fp4_mega_moe(
     (SwiGLU with the clamp applied after SiLU, no shared experts) or ``situ`` (SM100 only).
     The recipe defaults to ``(1, 1, 128)`` on SM90 and ``(1, 1, 32)`` elsewhere. RMSNorm and FP32 ``y`` are SM100-only.
     ``num_tokens_for_block_m`` (default: this rank's tokens) picks BLOCK_M. A rank receives the tokens of every rank, so
-    with uneven token counts pass one value on all ranks, e.g. the mean tokens per rank, and lay out the FP8 shared
-    expert's input SF with ``get_block_m_for_mega_moe`` of that value.
+    with uneven token counts pass one value on all ranks, e.g. the mean tokens per rank. On SM100, lay out the FP8
+    shared expert's input SF with ``get_block_m_for_mega_moe`` of that value; SM90 uses consecutive token rows.
     """
     validate_weight_layout(weight_layout)
     if getattr(sym_buffer, 'is_fp8_fp4_ext', False):

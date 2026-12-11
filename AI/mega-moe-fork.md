@@ -55,8 +55,8 @@ Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 | `scheduler/mega_moe/decode_shaped.cuh` | `DecodeShapedMegaMoEScheduler`: upstream's scheduler with the NVFP4 kernel's decode-shaped L1 rule (small tiles without ring reuse claim every L1 task before L2 tasks) |
 | `epilogue/post_expert_norm.cuh` | Shared partial reduction and RMS-scale calculation. BF16 and NVFP4 square `x * gamma`. The FP8/FP4 extension squares the unscaled output and uses a per-expert gain |
 | `layout/trtllm_weights.cuh`, `csrc/jit_kernels/impls/trtllm_weights.hpp`, `deep_gemm/mega_moe/trtllm.py` | The TRT-LLM MoE weight layouts, shared by the BF16, NVFP4 and FP8/FP4 fork kernels: B-tile (and NVFP4 scale) loads that undo TRT's row shuffles, the `[up; gate]` order, and the L1 output channel mapping; the host tensor maps; `weight_layout` validation |
-| `impls/sm90_fp8_fp4_mega_moe.cuh`, `layout/mega_moe.cuh`, `scheduler/mega_moe.cuh`, `csrc/jit_kernels/impls/sm90_fp8_fp4_mega_moe.hpp` | The SM90 kernel on the layout from before upstream's inference rework, frozen (kept byte-identical) |
-| `csrc/jit_kernels/heuristics/mega_moe_sm90.hpp`, `csrc/apis/sm90_mega_moe.hpp`, `deep_gemm/mega_moe/sm90.py` | SM90 heuristics, sizing, slicing and launch (ops `*_sm90_mega_moe`), and the SM90 weight transforms. `apis/sm90_mega_moe.hpp` includes the heuristics before the frozen launcher, which expects them |
+| `impls/sm90_fp8_fp4_mega_moe.cuh`, `layout/mega_moe.cuh`, `scheduler/mega_moe.cuh`, `csrc/jit_kernels/impls/sm90_fp8_fp4_mega_moe.hpp` | The SM90 kernel and ring scheduler, with compact FP32 activation SF rows for FP8 and FP4 routed weights and FP8 shared experts |
+| `csrc/jit_kernels/heuristics/mega_moe_sm90.hpp`, `csrc/apis/sm90_mega_moe.hpp`, `deep_gemm/mega_moe/sm90.py` | SM90 heuristics, sizing, slicing and launch (ops `*_sm90_mega_moe`), and the SM90 weight transforms. `apis/sm90_mega_moe.hpp` includes the heuristics before the launcher, which expects them |
 | `deep_gemm/mega/__init__.py`, `deep_gemm/mega/nvfp4.py` | The pre-`mega_moe` package names, re-exporting the legacy names |
 | `deep_gemm/mega_moe/ext.py`, the Mega MoE part of `deep_gemm/_C.py` | The legacy names and their dispatch (below) |
 | `tests/test_mega_moe_ext.py` | The legacy names against a PyTorch reference, including the fork FP8/FP4 and BF16 extensions |
@@ -81,10 +81,28 @@ Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 - Every launch name (`fp8_fp4_mega_moe`, `bf16_mega_moe`, `fp4_fp4_mega_moe`, `nvfp4_mega_moe` and the `*_inference`
   names) takes `num_tokens_for_block_m` on SM90 and on every SM100 kernel. It keys the whole kernel config (BLOCK_M
   and, on the NVFP4 kernel, the launch variants); the kernel still runs this rank's rows. A caller that passes it lays
-  out the shared expert's input SFs with the `get_block_m_*` of the same value.
+  out the shared expert's input SFs with the `get_block_m_*` of the same value on SM100. SM90 shared activation SF
+  rows are consecutive tokens, independent of BLOCK_M.
 
 Every SM100 buffer starts with `layout::inference::Workspace`, whose signals are zero again when a kernel exits, so
 buffers of different kernels can alias one allocation (`base=`) when they run one after another.
+
+### SM90 activation scale layout
+
+Both `fp8xfp4` and `fp8xfp8` use FP32 activation scales per 128 channels. The routed L1/L2 views have shapes
+`[num_ring_tokens, hidden / 128]` and `[num_ring_tokens, intermediate_hidden / 128]`, with strides
+`[1, num_ring_tokens]`. Their allocation is one SF row per ring token, reduced from sixteen rows per token.
+The input `x_sf` remains K-major, and the FP4/FP8 weight transforms and scale layouts are unchanged.
+
+Shared L1/L2 activation scales use the same consecutive-token layout, with the row capacity rounded up to 128
+once for the entire buffer. Callers must rebuild the extension and allocate fresh symmetric buffers. Fill the
+shared input using `buffer.shared_l1_acts_sf[:num_tokens].copy_(buffer.x_sf[:num_tokens])`; do not use the SM100
+UTCCP transpose or insert padding between M tiles. External input-preparation kernels must select this compact
+layout for SM90. The layout change covers ping-pong, cooperative and FP8 tokens-on-M task-group execution.
+
+The TMA activation-scale box contains BLOCK_M words. Shared-memory stages retain 128-byte address alignment;
+for BLOCK_M=16, the allocated stage has 32 words while the transaction barrier expects only the 16 transferred
+words. This alignment does not add padding to the global activation-scale buffers.
 
 ## Resyncing with upstream
 
@@ -93,7 +111,7 @@ buffers of different kernels can alias one allocation (`base=`) when they run on
    BF16 kernel, `sm100_fp8_fp4_mega_moe_ext` follows upstream's FP8/FP4 kernel,
    `sm100_nvfp4_mega_moe` follows its protocol, and `DecodeShapedMegaMoEScheduler`
    re-implements upstream's `get_next_task()` and `mainloop()`.
-3. Keep the SM90 files byte-identical.
+3. Preserve the fork's SM90 layout and scheduler, including its compact activation SF contract, when syncing SM100 files.
 4. Run `tests/test_mega_moe_inference.py`, `tests/test_mega_moe_ext.py`, `tests/test_nvfp4_mega_moe.py`, and the
    perf comparison against the previous `dev`.
 

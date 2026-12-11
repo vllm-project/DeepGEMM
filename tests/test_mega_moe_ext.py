@@ -251,6 +251,18 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         shared_dtype=torch.bfloat16 if shared_bf16 else None,
         with_post_expert_norm=with_per_expert_norm,
     )
+    if arch_major == 9:
+        for acts, scales in ((buffer.l1_acts, buffer.l1_acts_sf), (buffer.l2_acts, buffer.l2_acts_sf)):
+            assert scales.dtype == torch.float
+            assert scales.shape == (acts.size(0), acts.size(1) // 128)
+            assert scales.stride() == (1, acts.size(0))
+        if num_shared_experts > 0:
+            shared_sf_rows = align(buffer.num_max_tokens_per_rank, 128)
+            for scales, width in ((buffer.shared_l1_acts_sf, hidden),
+                                  (buffer.shared_l2_acts_sf, shared_intermediate_hidden)):
+                assert scales.dtype == torch.float
+                assert scales.shape == (shared_sf_rows, width // 128)
+                assert scales.stride() == (1, shared_sf_rows)
     # Ranks choose one BLOCK_M from the mean tokens per rank: always on SM90, with `--block-m-hint` on SM100
     num_tokens_for_block_m = None
     if arch_major == 9 or args.block_m_hint:
@@ -353,7 +365,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             x_sf = x_scales.contiguous() if arch_major == 9 else (x_scales.view(torch.int) >> 23).to(torch.uint8).view(torch.int)
             x, ref_x = (x_fp8, x_sf), (x_fp8, x_scales)
             if num_shared_experts > 0 and not shared_bf16:
-                shared_l1_x_sf = _to_shared_mega_moe_inference_sf_layout(x_sf, block_m, buffer.shared_l1_acts_sf.shape[0])
+                shared_l1_x_sf = x_sf if arch_major == 9 else \
+                    _to_shared_mega_moe_inference_sf_layout(x_sf, block_m, buffer.shared_l1_acts_sf.shape[0])
                 local_shared_l1_x_sf = shared_l1_x_sf if local_block_m == block_m else \
                     _to_shared_mega_moe_inference_sf_layout(x_sf, local_block_m, buffer.shared_l1_acts_sf.shape[0])
 
@@ -517,6 +530,11 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     dist_print(f' > Shared experts: {num_shared_experts}', once_in_node=True)
     dist_print(f' > Experts: {num_topk}/{num_experts}', once_in_node=True)
     dist_print(f' > Buffer: {buffer.buffer.nbytes / 2 ** 30:.3f} GiB', once_in_node=True)
+    if arch_major == 9:
+        routed_sf_bytes = buffer.l1_acts_sf.nbytes + buffer.l2_acts_sf.nbytes
+        shared_sf_bytes = 0 if num_shared_experts == 0 else buffer.shared_l1_acts_sf.nbytes + buffer.shared_l2_acts_sf.nbytes
+        dist_print(f' > Activation SF bytes: routed={routed_sf_bytes}, shared={shared_sf_bytes}, '
+                   f'ring_rows={buffer.l1_acts.size(0)}, capacity={buffer.num_max_tokens_per_rank}', once_in_node=True)
     dist_print(once_in_node=True)
 
     # Check correctness
@@ -540,7 +558,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         assert diff < max_diff and max_token_diff < max_token_diff_limit, f'calc_diff={diff}, max_token_diff={max_token_diff}'
         if (i + 1) % 100 == 0 or i == num_correctness_tests - 1:
             dist_print(f' > Correctness test #{i + 1}/{num_correctness_tests} passed', once_in_node=True)
-    if is_fp8_ext or args.check_block_m_hint:
+    if arch_major == 9 or is_fp8_ext or args.check_block_m_hint:
         # Keep graph addresses fixed while the same token changes destination rank.
         original = topk_idx.clone()
         shift = num_experts_per_rank if num_ranks > 1 else 1

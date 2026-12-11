@@ -1,8 +1,8 @@
 #pragma once
 
-// Frozen SM90 Mega MoE heuristics on `layout/mega_moe.cuh` and `scheduler/mega_moe.cuh` (fork-only, see
+// SM90 Mega MoE heuristics on `layout/mega_moe.cuh` and `scheduler/mega_moe.cuh` (fork-only, see
 // `AI/mega-moe-fork.md`). The MMA-kind helpers come from upstream's `mega_moe_inference.hpp`.
-// NOTES: `impls/sm90_fp8_fp4_mega_moe.hpp` stays byte-identical, so `apis/sm90_mega_moe.hpp` includes this header first
+// NOTES: `apis/sm90_mega_moe.hpp` includes this header before `impls/sm90_fp8_fp4_mega_moe.hpp`
 
 #include <algorithm>
 #include <cmath>
@@ -34,7 +34,7 @@ struct MegaMoEConfig {
     int load_block_m, load_block_n;
     int store_block_m_l1, store_block_m_l2;
 
-    // SF block sizes (UTCCP 128-aligned)
+    // SF block sizes: contiguous activation rows on SM90, UTCCP-aligned otherwise
     int sf_block_m, sf_block_n;
 
     // Ring capacity and SF ring token count
@@ -250,8 +250,9 @@ static std::pair<int, int> get_sm90_pipeline_config_for_mega_moe(
     const int smem_a_size_per_stage = block_m * block_k;
     const int smem_b_size_per_stage = block_n * block_k / (with_shared or routed_fp8 ? 1 : 2);
     const int smem_sfb_size_per_stage = routed_fp8 ? static_cast<int>(layout::kNumBlockSFStageWords) : sf_block_n;
+    const int smem_sfa_size_per_stage = align(sf_block_m, 32);
     const int smem_size_per_stage = smem_a_size_per_stage + smem_b_size_per_stage +
-        (sf_block_m + smem_sfb_size_per_stage) * static_cast<int>(sizeof(uint32_t)) + 2 * 8;
+        (smem_sfa_size_per_stage + smem_sfb_size_per_stage) * static_cast<int>(sizeof(uint32_t)) + 2 * 8;
     const int smem_fixed = smem_expert_count_size + smem_send_buffers_size + smem_cd + smem_amax + smem_task_info + smem_barriers;
 
     // Select maximum number of stages
@@ -280,7 +281,8 @@ static MegaMoEConfig get_mega_moe_config(
     const int load_block_m = is_sm90 ? block_m : block_m / 2;
     const int load_block_n = block_n;
     const auto [sf_block_m, sf_block_n] = is_mma_with_sf(mma_kind) ?
-        SM100ArchSpec::get_sf_uttcp_aligned_block_sizes(block_m, block_n, mma_kind) : std::pair(0, 0);
+        (is_sm90 ? std::pair(block_m, block_n) :
+         SM100ArchSpec::get_sf_uttcp_aligned_block_sizes(block_m, block_n, mma_kind)) : std::pair(0, 0);
     // NOTES: FP8 activations, FP8 weights, and FP4 weights (unpacked to 8-bit in smem,
     // or kept packed for NVFP4) all use 128B swizzle
     // SM90 keeps FP4 weights packed in smem, 64 bytes per 128-element row
