@@ -36,7 +36,10 @@ static void sm90_fp8_fp4_mega_moe(
     const float& activation_alpha,
     const float& activation_beta,
     const bool& fast_math,
-    const bool& routed_fp8
+    const bool& routed_fp8,
+    const bool& gated_activation,
+    const float* post_expert_norm_scales,
+    const float& post_expert_norm_eps
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -49,7 +52,7 @@ static void sm90_fp8_fp4_mega_moe(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens_for_block_m, num_topk, hidden, intermediate_hidden,
         num_ring_tokens, num_sf_ring_tokens,
-        MmaKind::MXFP8FP4, num_shared_experts, routed_fp8);
+        MmaKind::MXFP8FP4, num_shared_experts, routed_fp8, gated_activation);
 
     // Make tensormap
     constexpr int kGranK = 32;
@@ -79,11 +82,13 @@ static void sm90_fp8_fp4_mega_moe(
                                         config.block_k / 2, config.load_block_n, config.swizzle_weights_mode);
     };
     // L1 output and L2 activations are the same tensor, the post-SwiGLU output and its swizzling are half as wide
+    const int l1_out_block_n = gated_activation ? config.block_n / 2 : config.block_n;
+    const int l1_out_swizzle_mode = gated_activation ? config.swizzle_acts_mode / 2 : config.swizzle_acts_mode;
     const auto tensor_map_l1_acts = acts_desc(l1_acts, hidden, config.num_ring_tokens, config.block_k, config.load_block_m, config.swizzle_acts_mode);
     const auto tensor_map_l1_acts_sf = sf_desc(l1_acts_sf, config.num_sf_ring_tokens, hidden, config.sf_block_m, 1);
     const auto tensor_map_l1_weights = routed_weights_desc(l1_weights);
-    const auto tensor_map_l1_weights_sf = weights_sf_desc(l1_weights_sf, intermediate_hidden * 2, hidden, num_experts_per_rank);
-    const auto tensor_map_l1_output = acts_desc(l2_acts, intermediate_hidden, config.num_ring_tokens, config.block_n / 2, config.block_m, config.swizzle_acts_mode / 2);
+    const auto tensor_map_l1_weights_sf = weights_sf_desc(l1_weights_sf, intermediate_hidden * (gated_activation ? 2 : 1), hidden, num_experts_per_rank);
+    const auto tensor_map_l1_output = acts_desc(l2_acts, intermediate_hidden, config.num_ring_tokens, l1_out_block_n, config.block_m, l1_out_swizzle_mode);
     const auto tensor_map_l2_acts = acts_desc(l2_acts, intermediate_hidden, config.num_ring_tokens, config.block_k, config.load_block_m, config.swizzle_acts_mode);
     const auto tensor_map_l2_acts_sf = sf_desc(l2_acts_sf, config.num_sf_ring_tokens, intermediate_hidden, config.sf_block_m, 1);
     const auto tensor_map_l2_weights = routed_weights_desc(l2_weights);
@@ -148,7 +153,8 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
-        {}
+        {},
+        {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -170,7 +176,8 @@ static void __instantiate_kernel() {{
         to_string(activation_beta),
         fast_math ? "true" : "false",
         config.pingpong ? "true" : "false",
-        routed_fp8 ? "true" : "false"));
+        routed_fp8 ? "true" : "false",
+        gated_activation ? "true" : "false", post_expert_norm_scales != nullptr ? "true" : "false"));
 
     // Launch
     jit->launch(
@@ -201,7 +208,8 @@ static void __instantiate_kernel() {{
         tensor_map_shared_l2_acts,
         tensor_map_shared_l2_acts_sf,
         tensor_map_shared_l2_weights,
-        tensor_map_shared_l2_weights_sf);
+        tensor_map_shared_l2_weights_sf,
+        post_expert_norm_scales, post_expert_norm_eps);
 }
 
 } // namespace deep_gemm

@@ -50,11 +50,15 @@ static SymmBufferLayoutInfo build_sm90_symm_buffer_layout(
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const std::string& mma_type, const std::string& activation,
-    const int& num_shared_experts = 0) {
+    const int& num_shared_experts = 0, const bool& with_post_expert_norm = false) {
     DG_HOST_ASSERT(num_ranks > 0 and num_ranks <= layout::kNumMaxRanks);
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
-    DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep" or activation == "situ");
+    DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep" or activation == "situ" or activation == "relu2");
     DG_HOST_ASSERT(num_shared_experts >= 0);
+
+    const bool gated = activation != "relu2";
+    DG_HOST_ASSERT((gated and not with_post_expert_norm) or (mma_type == "fp8xfp4" and num_shared_experts == 0));
+    DG_HOST_ASSERT(gated or intermediate_hidden % 256 == 0);
 
     // Parse MMA type
     const auto mma_kind = parse_mma_kind(mma_type);
@@ -76,8 +80,9 @@ static SymmBufferLayoutInfo build_sm90_symm_buffer_layout(
     for (const auto& block_m: layout::kCandidateBlockM) {
         const auto num_pool_blocks = ceil_div(num_max_routed_tokens, block_m) + num_experts_per_rank;
         // FP8 routed weights at BLOCK_M 128 run tokens on M with task groups on SM90
+        // The capacity helper takes a gated intermediate width, i.e. half the L1 width
         const auto num_live_pool_blocks = sched::get_num_max_live_pool_blocks(
-            num_pool_blocks, num_sms, hidden, intermediate_hidden,
+            num_pool_blocks, num_sms, hidden, gated ? intermediate_hidden : intermediate_hidden / 2,
             mma_type == "fp8xfp8" and block_m == 128 ? sched::kNumSM90TaskGroupMBlocks : 1);
         num_ring_tokens = std::max(num_ring_tokens, num_live_pool_blocks * block_m);
     }
@@ -92,7 +97,7 @@ static SymmBufferLayoutInfo build_sm90_symm_buffer_layout(
         nullptr, hidden, intermediate_hidden,
         num_ranks, num_experts, num_max_tokens_per_rank,
         num_topk, num_ring_tokens, num_sf_ring_tokens, with_sf,
-        num_shared_experts, num_mma_elem_bits, sf_gran_k, 0
+        num_shared_experts, with_post_expert_norm, num_mma_elem_bits, sf_gran_k, 0
     );
 
     // Check SF buffer requirements
@@ -210,7 +215,9 @@ static void sm90_fp8_fp4_mega_moe_api(
     const bool& fast_math,
     const float& activation_alpha,
     const float& activation_beta,
-    const std::optional<int64_t>& num_tokens_for_block_m
+    const std::optional<int64_t>& num_tokens_for_block_m,
+    const std::optional<torch::stable::Tensor>& post_expert_norm_scales_opt,
+    const float& post_expert_norm_eps
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
@@ -222,8 +229,9 @@ static void sm90_fp8_fp4_mega_moe_api(
     const auto num_tokens = static_cast<int>(y.size(0));
     const auto [rm, rn, rk] = recipe;
     DG_HOST_ASSERT(rm == 1 and rn == 1 and rk == 128);
-    DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep");
+    DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep" or activation == "relu2");
     DG_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == shared_l2_weights_tuple_opt.has_value());
+    const bool gated = activation != "relu2";
 
     // Activation checks
     const auto activation_clamp =
@@ -235,9 +243,11 @@ static void sm90_fp8_fp4_mega_moe_api(
     }
     DG_HOST_ASSERT(std::isfinite(activation_alpha));
     DG_HOST_ASSERT(std::isfinite(activation_beta));
+    if (not gated)
+        DG_HOST_ASSERT(not activation_clamp_opt.has_value() and activation_alpha == 1.0f and activation_beta == 0.0f);
 
     // Tensor checks
-    const auto [num_experts_per_rank, intermediate_hidden_2, hidden] = check_weights_layout_3d(l1_weights);
+    const auto [num_experts_per_rank, l1_shape_n, hidden] = check_weights_layout_3d(l1_weights);
     const auto [num_experts_per_rank_, hidden_, intermediate_hidden] = check_weights_layout_3d(l2_weights);
     DG_HOST_ASSERT(is_localized(l1_weights) == is_localized(l2_weights));
     const auto weight_dtype = l1_weights.scalar_type();
@@ -246,7 +256,7 @@ static void sm90_fp8_fp4_mega_moe_api(
     DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
     DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_);
     DG_HOST_ASSERT(hidden == hidden_);
-    DG_HOST_ASSERT(intermediate_hidden_2 == 2 * intermediate_hidden);
+    DG_HOST_ASSERT(l1_shape_n == (gated ? 2 : 1) * intermediate_hidden);
 
     // Output: BF16
     DG_HOST_ASSERT(y.scalar_type() == torch::headeronly::ScalarType::BFloat16 and y.is_contiguous());
@@ -259,7 +269,7 @@ static void sm90_fp8_fp4_mega_moe_api(
     constexpr int kGranMN = 1;
     const int gran_k = routed_fp8 ? 128 : 32, sf_mn_div = routed_fp8 ? 128 : 1;
     const auto sf_dtype = routed_fp8 ? torch::headeronly::ScalarType::Float : torch::headeronly::ScalarType::Int;
-    check_sf_layout(l1_weights_sf, intermediate_hidden * 2 / sf_mn_div, hidden, kGranMN, gran_k,
+    check_sf_layout(l1_weights_sf, l1_shape_n / sf_mn_div, hidden, kGranMN, gran_k,
                     num_experts_per_rank, true, false, sf_dtype);
     check_sf_layout(l2_weights_sf, hidden / sf_mn_div, intermediate_hidden, kGranMN, gran_k,
                     num_experts_per_rank, true, false, sf_dtype);
@@ -303,10 +313,22 @@ static void sm90_fp8_fp4_mega_moe_api(
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
         weight_dtype == torch::headeronly::ScalarType::Float8_e4m3fn ? "fp8xfp8" : "fp8xfp4",
-        activation, num_shared_experts
+        activation, num_shared_experts, post_expert_norm_scales_opt.has_value()
     );
     DG_HOST_ASSERT(torch_compat::nbytes(sym_buffer) >= static_cast<size_t>(layout_info.num_bytes));
     DG_HOST_ASSERT(num_experts == num_experts_);
+
+    const float* post_expert_norm_scales_ptr = nullptr;
+    if (post_expert_norm_scales_opt.has_value()) {
+        const auto& scales = post_expert_norm_scales_opt.value();
+        DG_HOST_ASSERT(scales.scalar_type() == torch::headeronly::ScalarType::Float and scales.is_contiguous());
+        DG_HOST_ASSERT(scales.dim() == 2 and scales.size(0) == num_experts_per_rank and scales.size(1) == hidden);
+        DG_HOST_ASSERT(scales.is_cuda() and scales.get_device_index() == y.get_device_index());
+        // The kernel loads the scales as `float4`
+        DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(scales.data_ptr()) % 16 == 0);
+        DG_HOST_ASSERT(std::isfinite(post_expert_norm_eps) and post_expert_norm_eps > 0);
+        post_expert_norm_scales_ptr = scales.const_data_ptr<float>();
+    }
 
     // Already registered tensors
     const auto [x, x_sf, topk_idx, topk_weights,
@@ -332,7 +354,7 @@ static void sm90_fp8_fp4_mega_moe_api(
                           num_tokens, checked_int(num_tokens_for_block_m.value_or(num_tokens)), num_topk,
                           hidden, intermediate_hidden,
                           activation_clamp, activation == "swiglustep", activation_alpha, activation_beta, fast_math,
-                          routed_fp8);
+                          routed_fp8, gated, post_expert_norm_scales_ptr, post_expert_norm_eps);
 
     // Zero the entire symmetric buffer for debug mode
     // NOTES: caller must re-copy inputs into the buffer before each kernel call
@@ -361,12 +383,12 @@ static int64_t get_block_m_for_sm90_mega_moe(
 static std::tuple<int64_t, std::vector<int64_t>> get_symm_buffer_size_for_sm90_mega_moe(
     int64_t num_ranks, int64_t num_experts, int64_t num_max_tokens_per_rank,
     int64_t num_topk, int64_t hidden, int64_t intermediate_hidden,
-    const std::string& mma_type, const std::string& activation, int64_t num_shared_experts) {
+    const std::string& mma_type, const std::string& activation, int64_t num_shared_experts, bool with_post_expert_norm) {
     const auto layout_info = mega_moe::sm90::build_sm90_symm_buffer_layout(
         mega_moe::sm90::checked_int(num_ranks), mega_moe::sm90::checked_int(num_experts),
         mega_moe::sm90::checked_int(num_max_tokens_per_rank), mega_moe::sm90::checked_int(num_topk),
         mega_moe::sm90::checked_int(hidden), mega_moe::sm90::checked_int(intermediate_hidden),
-        mma_type, activation, mega_moe::sm90::checked_int(num_shared_experts));
+        mma_type, activation, mega_moe::sm90::checked_int(num_shared_experts), with_post_expert_norm);
     return std::make_tuple(layout_info.num_bytes, layout_info.to_int_list());
 }
 
@@ -392,7 +414,9 @@ static void sm90_fp8_fp4_mega_moe(
     const bool& fast_math,
     const double& activation_alpha,
     const double& activation_beta,
-    const std::optional<int64_t>& num_tokens_for_block_m) {
+    const std::optional<int64_t>& num_tokens_for_block_m,
+    const std::optional<torch::stable::Tensor>& post_expert_norm_scales,
+    const double& post_expert_norm_eps) {
     DG_HOST_ASSERT(recipe.size() == 3);
     mega_moe::sm90::sm90_fp8_fp4_mega_moe_api(
         y, {l1_weights, l1_weights_sf}, {l2_weights, l2_weights_sf},
@@ -404,7 +428,8 @@ static void sm90_fp8_fp4_mega_moe(
         {mega_moe::sm90::checked_int(recipe[0]), mega_moe::sm90::checked_int(recipe[1]),
          mega_moe::sm90::checked_int(recipe[2])},
         activation, to_optional_float(activation_clamp_opt), fast_math,
-        static_cast<float>(activation_alpha), static_cast<float>(activation_beta), num_tokens_for_block_m);
+        static_cast<float>(activation_alpha), static_cast<float>(activation_beta), num_tokens_for_block_m,
+        post_expert_norm_scales, static_cast<float>(post_expert_norm_eps));
 }
 
 } // namespace deep_gemm::torch_registration
@@ -412,9 +437,9 @@ static void sm90_fp8_fp4_mega_moe(
 STABLE_TORCH_LIBRARY_FRAGMENT(deep_gemm, m) {
     m.def("get_token_alignment_for_sm90_mega_moe() -> int");
     m.def("get_block_m_for_sm90_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_tokens, int num_topk, str mma_type) -> int");
-    m.def("get_symm_buffer_size_for_sm90_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, str mma_type, str activation, int num_shared_experts) -> (int, int[])");
+    m.def("get_symm_buffer_size_for_sm90_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, str mma_type, str activation, int num_shared_experts, bool with_post_expert_norm=False) -> (int, int[])");
     m.def("_slice_symm_buffer_for_sm90_mega_moe(Tensor(a) buffer, int[] layout_info) -> (Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a))");
-    m.def("sm90_fp8_fp4_mega_moe(Tensor(a!) y, Tensor l1_weights, Tensor l1_weights_sf, Tensor l2_weights, Tensor l2_weights_sf, Tensor? shared_l1_weights, Tensor? shared_l1_weights_sf, Tensor? shared_l2_weights, Tensor? shared_l2_weights_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, int? num_tokens_for_block_m) -> ()");
+    m.def("sm90_fp8_fp4_mega_moe(Tensor(a!) y, Tensor l1_weights, Tensor l1_weights_sf, Tensor l2_weights, Tensor l2_weights_sf, Tensor? shared_l1_weights, Tensor? shared_l1_weights_sf, Tensor? shared_l2_weights, Tensor? shared_l2_weights_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, int? num_tokens_for_block_m, Tensor? post_expert_norm_scales=None, float post_expert_norm_eps=0.0) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(deep_gemm, CompositeExplicitAutograd, m) {

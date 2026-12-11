@@ -226,7 +226,7 @@ static std::pair<int, int> get_sm90_pipeline_config_for_mega_moe(
     const int& num_bytes_per_pull, const int& store_block_m_l1, const int& store_block_m_l2,
     const int& sf_block_m, const int& sf_block_n,
     const int& num_dispatch_warps, const int& num_math_warps,
-    const bool& with_shared, const bool& routed_fp8, const bool& pingpong) {
+    const bool& with_shared, const bool& routed_fp8, const bool& pingpong, const bool& gated_activation) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumScheduleStages = 2;
     constexpr int kNumAmaxSlots = 2;
@@ -239,7 +239,7 @@ static std::pair<int, int> get_sm90_pipeline_config_for_mega_moe(
     const int smem_send_buffers_size = align(
         static_cast<int>(layout::Buffer(layout::Data(num_bytes_per_pull), num_dispatch_warps, 1).get_num_bytes()),
         kSmemAlignment);
-    const int smem_cd_l1 = store_block_m_l1 * (block_n / 2);
+    const int smem_cd_l1 = store_block_m_l1 * (gated_activation ? block_n / 2 : block_n);
     const int smem_cd_l2 = store_block_m_l2 * block_n * static_cast<int>(sizeof(nv_bfloat16));
     const int smem_cd = num_pipelines * align(std::max(smem_cd_l1, smem_cd_l2), kSmemAlignment);
     const int smem_amax = (num_math_warps + num_pipelines * kNumAmaxSlots) * block_m * static_cast<int>(sizeof(float));
@@ -269,7 +269,8 @@ static MegaMoEConfig get_mega_moe_config(
     const int& num_sf_ring_tokens,
     const MmaKind& mma_kind,
     const int& num_shared_experts = 0,
-    const bool& routed_fp8 = false) {
+    const bool& routed_fp8 = false,
+    const bool& gated_activation = true) {
     const bool is_sm90 = jit->device.get_arch_major() == 9;
 
     // Block config
@@ -316,7 +317,7 @@ static MegaMoEConfig get_mega_moe_config(
             block_m, block_n, block_k, num_bytes_per_pull, store_block_m_l1, store_block_m_l2,
             sf_block_m, sf_block_n,
             num_dispatch_threads / 32, num_epilogue_threads / 32,
-            num_shared_experts > 0, routed_fp8, pingpong) :
+            num_shared_experts > 0, routed_fp8, pingpong, gated_activation) :
         get_pipeline_config_for_mega_moe(
             SM100ArchSpec::smem_capacity,
             num_experts, hidden,

@@ -53,10 +53,10 @@ Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 | `impls/sm100_nvfp4_mega_moe.cuh`, `layout/nvfp4_mega_moe.cuh`, `csrc/jit_kernels/{impls,heuristics}/*nvfp4_mega_moe.hpp`, `csrc/apis/nvfp4_mega_moe.hpp`, `deep_gemm/mega_moe/nvfp4.py` | The NVFP4 kernel behind both `nvfp4_mega_moe` (`NVFP4SymmBuffer`) and `fp4_fp4_mega_moe` (`FP4SymmBuffer`): packed E2M1 with per-16 E4M3 scales, MXFP8 or BF16 shared experts (from the buffer, or from the caller's `x_bf16`), per-expert gate/up L1 alphas, per-expert L2 input scales folded in by the kernel, per-token input scales, the post-expert norm, TRT-LLM weights; for the FP4 x FP4 API only, dev's B300 EP4 decode tile (`get_block_m_for_fp4_fp4_mega_moe`). See [NVFP4 MegaMoE](nvfp4-mega-moe.md) |
 | `deep_gemm/include/deep_gemm/ptx/nvfp4.cuh`, `deep_gemm/utils/nvfp4.py` | NVFP4 PTX helpers of the NVFP4 kernel, and NVFP4 quantization utilities for callers and tests |
 | `scheduler/mega_moe/decode_shaped.cuh` | `DecodeShapedMegaMoEScheduler`: upstream's scheduler with the NVFP4 kernel's decode-shaped L1 rule (small tiles without ring reuse claim every L1 task before L2 tasks) |
-| `epilogue/post_expert_norm.cuh` | Shared partial reduction and RMS-scale calculation. BF16 and NVFP4 square `x * gamma`. The FP8/FP4 extension squares the unscaled output and uses a per-expert gain |
+| `epilogue/post_expert_norm.cuh` | Shared partial reduction and RMS-scale calculation. BF16 and NVFP4 square `x * gamma`. The FP8/FP4 extension and SM90 square the unscaled output and use a per-expert gain |
 | `layout/trtllm_weights.cuh`, `csrc/jit_kernels/impls/trtllm_weights.hpp`, `deep_gemm/mega_moe/trtllm.py` | The TRT-LLM MoE weight layouts, shared by the BF16, NVFP4 and FP8/FP4 fork kernels: B-tile (and NVFP4 scale) loads that undo TRT's row shuffles, the `[up; gate]` order, and the L1 output channel mapping; the host tensor maps; `weight_layout` validation |
-| `impls/sm90_fp8_fp4_mega_moe.cuh`, `layout/mega_moe.cuh`, `scheduler/mega_moe.cuh`, `csrc/jit_kernels/impls/sm90_fp8_fp4_mega_moe.hpp` | The SM90 kernel on the layout from before upstream's inference rework, frozen (kept byte-identical) |
-| `csrc/jit_kernels/heuristics/mega_moe_sm90.hpp`, `csrc/apis/sm90_mega_moe.hpp`, `deep_gemm/mega_moe/sm90.py` | SM90 heuristics, sizing, slicing and launch (ops `*_sm90_mega_moe`), and the SM90 weight transforms. `apis/sm90_mega_moe.hpp` includes the heuristics before the frozen launcher, which expects them |
+| `impls/sm90_fp8_fp4_mega_moe.cuh`, `layout/mega_moe.cuh`, `scheduler/mega_moe.cuh`, `csrc/jit_kernels/impls/sm90_fp8_fp4_mega_moe.hpp` | The SM90 kernel on the layout from before upstream's inference rework. Fork extensions only: `relu2` and the per-expert output norm for FP4 routed experts without shared experts (plus the `kHasShared` top-k=32 mask guard); SwiGLU mainloops compile to identical machine code |
+| `csrc/jit_kernels/heuristics/mega_moe_sm90.hpp`, `csrc/apis/sm90_mega_moe.hpp`, `deep_gemm/mega_moe/sm90.py` | SM90 heuristics, sizing, slicing and launch (ops `*_sm90_mega_moe`), and the SM90 weight transforms. `apis/sm90_mega_moe.hpp` includes the heuristics before the launcher, which expects them |
 | `deep_gemm/mega/__init__.py`, `deep_gemm/mega/nvfp4.py` | The pre-`mega_moe` package names, re-exporting the legacy names |
 | `deep_gemm/mega_moe/ext.py`, the Mega MoE part of `deep_gemm/_C.py` | The legacy names and their dispatch (below) |
 | `tests/test_mega_moe_ext.py` | The legacy names against a PyTorch reference, including the fork FP8/FP4 and BF16 extensions |
@@ -70,7 +70,7 @@ Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 - The legacy names (`SymmBuffer`, `get_symm_buffer_for_mega_moe`, `get_block_m_for_mega_moe`,
   `transform_weights_for_mega_moe`, `fp8_fp4_mega_moe`, `bf16_mega_moe`, `fp4_fp4_mega_moe`, and `_C`'s
   `get_symm_buffer_size_for_mega_moe` / `get_token_alignment_for_mega_moe`) keep the signatures vLLM calls, and pick:
-  - SM90: the SM90 kernel and its layout;
+  - SM90: the SM90 kernel and its layout, also for `relu2` and per-expert output RMSNorm;
   - `mma_type='fp4xfp4'`: the NVFP4 kernel (`SymmBuffer` returns an `FP4SymmBuffer`);
   - `bf16_mega_moe`: the fork BF16 kernel, with or without its features. Without the barrier-free dispatch, upstream's
     BF16 kernel is up to 1.1x slower at small batches on 32 ranks. The BF16 buffer of the legacy names has room for the
@@ -93,11 +93,11 @@ buffers of different kernels can alias one allocation (`base=`) when they run on
    BF16 kernel, `sm100_fp8_fp4_mega_moe_ext` follows upstream's FP8/FP4 kernel,
    `sm100_nvfp4_mega_moe` follows its protocol, and `DecodeShapedMegaMoEScheduler`
    re-implements upstream's `get_next_task()` and `mainloop()`.
-3. Keep the SM90 files byte-identical.
+3. Keep the SM90 SwiGLU kernels' machine code identical; change the SM90 files only for fork extensions.
 4. Run `tests/test_mega_moe_inference.py`, `tests/test_mega_moe_ext.py`, `tests/test_nvfp4_mega_moe.py`, and the
    perf comparison against the previous `dev`.
 
-Preserve the `kHasShared` compile-time guard around the FP8/FP4 extension's shared-slot mask. A routed-only launch
+Preserve the `kHasShared` compile-time guard around the FP8/FP4 extension's and SM90's shared-slot mask. A routed-only launch
 can use top-k 32, so it must compile without shifting a 32-bit mask by 32 bits.
 
 ## FP8/FP4 regression commands
@@ -134,6 +134,29 @@ done
 "${run[@]}" --num-processes 8 --num-experts 256 --num-topk 8 --hidden 8192 \
     --intermediate-hidden 1024 --num-max-tokens-per-rank 256 --num-tokens 37 \
     --mma-type fp8xfp4 --activation relu2 --shared-dtype bf16 --post-expert-norm 1 --weight-layout trtllm
+```
+
+On Hopper (SM90), the routed-only FP4 `relu2` and per-expert output norm paths (ping-pong, `BLOCK_M=128` prefetch,
+non-ping-pong with `> 64` local experts, 2-chunk combine for `hidden > 4096`, and 2-rank top-k=32 with masked slots):
+
+```bash
+for act in relu2 swiglu; do
+    "${run[@]}" "${small[@]}" --mma-type fp8xfp4 --num-shared-experts 0 \
+        --activation "$act" --post-expert-norm 1
+done
+"${run[@]}" "${small[@]}" --mma-type fp8xfp4 --num-shared-experts 0 --activation relu2 --post-expert-norm 0
+"${run[@]}" --num-processes 2 --num-experts 16 --num-topk 4 --hidden 512 --intermediate-hidden 512 \
+    --num-max-tokens-per-rank 256 --num-tokens 220 --mma-type fp8xfp4 --num-shared-experts 0 \
+    --activation relu2 --post-expert-norm 1
+"${run[@]}" --num-processes 1 --num-experts 128 --num-topk 8 --hidden 512 --intermediate-hidden 256 \
+    --num-max-tokens-per-rank 256 --num-tokens 200 --mma-type fp8xfp4 --num-shared-experts 0 \
+    --activation relu2 --post-expert-norm 1 --masked-ratio 0.2
+"${run[@]}" --num-processes 1 --num-experts 8 --num-topk 4 --hidden 6144 --intermediate-hidden 512 \
+    --num-max-tokens-per-rank 128 --num-tokens 37 --mma-type fp8xfp4 --num-shared-experts 0 \
+    --activation relu2 --post-expert-norm 1
+"${run[@]}" --num-processes 2 --num-experts 32 --num-topk 32 --hidden 512 --intermediate-hidden 256 \
+    --num-max-tokens-per-rank 128 --num-tokens 37 --mma-type fp8xfp4 --num-shared-experts 0 \
+    --activation relu2 --post-expert-norm 1 --masked-ratio 0.2
 ```
 
 `tests/test_mega_moe_ext.py` and `tests/test_nvfp4_mega_moe.py` pass the mean tokens per rank as
