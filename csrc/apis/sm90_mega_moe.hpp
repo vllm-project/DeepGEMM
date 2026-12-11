@@ -18,7 +18,7 @@
 #include <deep_gemm/scheduler/mega_moe.cuh>
 
 #include "../runtime/runtime.hpp"
-// NOTES: the SM90 heuristics go first, as `impls/sm90_fp8_fp4_mega_moe.hpp` (byte-identical to the frozen SM90 code)
+// NOTES: the SM90 heuristics go first, as `impls/sm90_fp8_fp4_mega_moe.hpp`
 // expects them from its `heuristics/mega_moe.hpp` include
 #include "../jit_kernels/heuristics/mega_moe_sm90.hpp"
 #include "../jit_kernels/impls/sm90_fp8_fp4_mega_moe.hpp"
@@ -222,7 +222,8 @@ static void sm90_fp8_fp4_mega_moe_api(
     const auto num_tokens = static_cast<int>(y.size(0));
     const auto [rm, rn, rk] = recipe;
     DG_HOST_ASSERT(rm == 1 and rn == 1 and rk == 128);
-    DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep");
+    const bool situ = activation == "situ";
+    DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep" or situ);
     DG_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == shared_l2_weights_tuple_opt.has_value());
 
     // Activation checks
@@ -242,6 +243,10 @@ static void sm90_fp8_fp4_mega_moe_api(
     DG_HOST_ASSERT(is_localized(l1_weights) == is_localized(l2_weights));
     const auto weight_dtype = l1_weights.scalar_type();
     DG_HOST_ASSERT(weight_dtype == torch::headeronly::ScalarType::Float8_e4m3fn or weight_dtype == kPackedFP4);
+    if (situ) {
+        DG_HOST_ASSERT(weight_dtype == kPackedFP4);
+        DG_HOST_ASSERT(activation_alpha > 0 and activation_beta >= 0);
+    }
     DG_HOST_ASSERT(l2_weights.scalar_type() == weight_dtype);
     DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
     DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_);
@@ -331,7 +336,8 @@ static void sm90_fp8_fp4_mega_moe_api(
                           num_shared_experts,
                           num_tokens, checked_int(num_tokens_for_block_m.value_or(num_tokens)), num_topk,
                           hidden, intermediate_hidden,
-                          activation_clamp, activation == "swiglustep", activation_alpha, activation_beta, fast_math,
+                          situ ? std::numeric_limits<float>::infinity() : activation_clamp,
+                          activation == "swiglustep", situ, activation_alpha, activation_beta, fast_math,
                           routed_fp8);
 
     // Zero the entire symmetric buffer for debug mode

@@ -220,13 +220,14 @@ def fp8_fp4_mega_moe(
     fast_math: bool = True,
     rms_weights: Optional[torch.Tensor] = None,
     rms_eps: Optional[float] = None,
-    activation_alpha: float = 1.0,
-    activation_beta: float = 0.0,
+    activation_alpha: Optional[float] = None,
+    activation_beta: Optional[float] = None,
     num_tokens_for_block_m: Optional[int] = None,
     post_expert_norm_scales: Optional[torch.Tensor] = None,
     post_expert_norm_eps: float = 0.0,
     x_bf16: Optional[torch.Tensor] = None,
-    weight_layout: str = "native"
+    weight_layout: str = "native",
+    *, situ_beta: Optional[float] = None, situ_linear_beta: Optional[float] = None
 ) -> None:
     """Launch the default kernel, or the SM100 extension for ReLU² and per-expert output RMSNorm.
 
@@ -235,12 +236,25 @@ def fp8_fp4_mega_moe(
     experts keep the native layout.
 
     ``activation`` is ``swiglu`` (``gate * sigmoid(alpha * gate) * (up + beta)``), ``swiglustep``
-    (SwiGLU with the clamp applied after SiLU, no shared experts) or ``situ`` (SM100 only).
+    (SwiGLU with the clamp applied after SiLU, no shared experts) or ``situ`` (on SM90, FP4 routed weights only).
     The recipe defaults to ``(1, 1, 128)`` on SM90 and ``(1, 1, 32)`` elsewhere. RMSNorm and FP32 ``y`` are SM100-only.
     ``num_tokens_for_block_m`` (default: this rank's tokens) picks BLOCK_M. A rank receives the tokens of every rank, so
     with uneven token counts pass one value on all ranks, e.g. the mean tokens per rank, and lay out the FP8 shared
     expert's input SF with ``get_block_m_for_mega_moe`` of that value.
     """
+    if situ_beta is not None or situ_linear_beta is not None:
+        if activation != 'situ':
+            raise ValueError('situ_beta and situ_linear_beta require activation="situ"')
+        if situ_beta is not None:
+            if activation_alpha is not None and activation_alpha != situ_beta:
+                raise ValueError('Conflicting activation_alpha and situ_beta')
+            activation_alpha = situ_beta
+        if situ_linear_beta is not None:
+            if activation_beta is not None and activation_beta != situ_linear_beta:
+                raise ValueError('Conflicting activation_beta and situ_linear_beta')
+            activation_beta = situ_linear_beta
+    activation_alpha = 1.0 if activation_alpha is None else activation_alpha
+    activation_beta = 0.0 if activation_beta is None else activation_beta
     validate_weight_layout(weight_layout)
     if getattr(sym_buffer, 'is_fp8_fp4_ext', False):
         assert activation == sym_buffer.activation, 'The launch and buffer must use the same activation'

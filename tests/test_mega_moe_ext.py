@@ -7,6 +7,7 @@ top-k slots in order, in FP32.
 """
 import argparse
 import random
+import statistics
 import torch
 import torch.distributed as dist
 from typing import Tuple
@@ -223,8 +224,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     assert not is_fp8_ext or (arch_major == 10 and not is_bf16xbf16)
     assert not shared_bf16 or (is_relu2 and num_shared_experts > 0)
     assert args.activation != 'situ' or not is_bf16xbf16, 'SiTU requires FP8/FP4 Mega MoE'
-    assert arch_major != 9 or not (is_bf16xbf16 or args.activation == 'situ' or args.rms_norm or fp32_output), \
-        'BF16, SiTU, RMSNorm and FP32 output are SM100-only'
+    assert arch_major != 9 or not (is_bf16xbf16 or args.rms_norm or fp32_output), \
+        'BF16, RMSNorm and FP32 output are SM100-only'
 
     # SM90 quantizes activations per 128 channels with FP32 scales, and gives FP8 x FP8 weights FP32 128x128 block scales
     gran_k = 128 if arch_major == 9 else 32
@@ -560,6 +561,44 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         dist_print('CUDA graph replay with changing expert IDs passed', once_in_node=True)
     dist_print(once_in_node=True)
 
+    if args.bench_kimi_situ:
+        copy_inputs_to_buffer(True)
+        for n in (1, 16, 128, 256, num_tokens):
+            y = torch.empty((n, hidden), device='cuda', dtype=output_dtype)
+
+            def launch_situ():
+                deep_gemm.fp8_fp4_mega_moe(y=y, l1_weights=transformed_l1_weights, l2_weights=transformed_l2_weights,
+                                          sym_buffer=buffer, num_tokens_for_block_m=n, activation='situ',
+                                          activation_alpha=args.activation_alpha, activation_beta=args.activation_beta,
+                                          fast_math=True)
+
+            for _ in range(4):
+                launch_situ()
+            expected = y.clone()
+            graph = torch.cuda.CUDAGraph()
+            launches_per_sample = 16
+            with torch.cuda.graph(graph):
+                for _ in range(launches_per_sample):
+                    launch_situ()
+            graph.replay()
+            assert torch.equal(y, expected), 'SiTU graph replay differs from eager'
+
+            start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+            samples = []
+            for _ in range(16):
+                dist.barrier(group=group)
+                torch.cuda.synchronize()
+                start.record()
+                graph.replay()
+                end.record()
+                end.synchronize()
+                samples.append(start.elapsed_time(end) / launches_per_sample)
+            # Each replay ends when the slowest EP rank finishes.
+            times = torch.tensor(samples, device='cuda')
+            dist.all_reduce(times, op=dist.ReduceOp.MAX, group=group)
+            dist_print(f'SiTU: tokens/rank={n} BLOCK_M={get_block_m(n)} median_ms={statistics.median(times.tolist()):.4f}',
+                       once_in_node=True)
+
     # Exit
     dist.barrier()
     buffer.destroy()
@@ -608,8 +647,19 @@ if __name__ == '__main__':
     # Test settings
     parser.add_argument('--num-correctness-tests', type=int, default=None, help='Pressure test')
     parser.add_argument('--local-rank-idx', type=int, default=None, help='Run as single process with this local rank')
+    parser.add_argument('--kimi-situ', action='store_true',
+                        help='Exercise Kimi latent routed experts with 112 local experts per rank (default EP8)')
+    parser.add_argument('--bench-kimi-situ', action='store_true',
+                        help='Run the Kimi SiTU numeric preset, then measure CUDA graph latency at five token counts')
     args = parser.parse_args()
-    if args.activation == 'relu2':
+    if args.bench_kimi_situ and args.num_correctness_tests is not None and args.num_correctness_tests < 1:
+        parser.error('--bench-kimi-situ requires at least one correctness iteration to prepare inputs')
+    if args.kimi_situ or args.bench_kimi_situ:
+        args.activation, args.activation_alpha, args.activation_beta = 'situ', 4.0, 25.0
+        args.hidden, args.intermediate_hidden = 3584, 3072
+        args.num_topk, args.num_experts, args.num_shared_experts = 16, 112 * args.num_processes, 0
+        args.num_max_tokens_per_rank, args.num_tokens, args.fast_math = 1000, 1000, 1
+    if args.activation in ('situ', 'relu2'):
         args.activation_clamp = None
 
     if args.local_rank_idx is not None:
