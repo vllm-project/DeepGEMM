@@ -171,7 +171,9 @@ buffer, pass the two BF16 shared weights directly, and supply the contiguous,
 16-byte-aligned BF16 input as `x_bf16`. Its address must stay stable during
 CUDA graph replay.
 
-On SM90, `fp8_fp4_mega_moe` takes FP4 or FP8 routed weights (`mma_type='fp8xfp4'` or `'fp8xfp8'`) with `swiglu` or `swiglustep` only.
+On SM90, `fp8_fp4_mega_moe` takes FP4 or FP8 routed weights (`mma_type='fp8xfp4'` or `'fp8xfp8'`) with `swiglu` or `swiglustep`; `situ` requires FP4 routed weights.
+For `activation='situ'`, the legacy Python API accepts `situ_beta` and `situ_linear_beta` as aliases for
+`activation_alpha` and `activation_beta`. Conflicting values or aliases on other activations raise `ValueError`.
 Its recipe is `(1, 1, 128)`, the default there: `buffer.x_sf` holds one FP32 scale `amax / 448` per 128 channels, as the bits of each word.
 FP8 routed and shared weights take `float32` 128x128 block scales, `[E, N / 128, K / 128]`, through `transform_weights_for_mega_moe`.
 `transform_weights_for_mega_moe` also re-encodes the weights and SF for SM90, first raises FP4 groups more than 11 exponents below their row maximum (re-rounding their codes), then asserts that the SF exponents of each FP4 weight row span at most 11; 32-element groups with all-zero codes are exempt (without the weights, only 128-channel blocks whose 4 exponents are all 0), and rows with a maximum exponent below 7 (such as zero padding) get a zero scale.

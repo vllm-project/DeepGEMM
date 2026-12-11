@@ -7,7 +7,7 @@
 #include <cutlass/arch/barrier.h>
 #include <cutlass/arch/reg_reconfig.h>
 
-#include <deep_gemm/common/math.cuh>
+#include <deep_gemm/common/situ.cuh>
 #include <deep_gemm/common/tma_copy.cuh>
 #include <deep_gemm/common/utils.cuh>
 #include <deep_gemm/comm/barrier.cuh>
@@ -22,27 +22,6 @@
 #include <deep_gemm/ptx/utils.cuh>
 
 namespace deep_gemm::fp8_fp4_ext {
-
-template <bool kFastMath>
-CUTLASS_DEVICE float2 situ_sigmoid_f32x2(const float2& values) {
-    const auto exponentials = make_float2(
-        kFastMath ? __expf(-values.x) : expf(-values.x),
-        kFastMath ? __expf(-values.y) : expf(-values.y));
-    const auto denominators = __fadd2_rn({1.0f, 1.0f}, exponentials);
-    if constexpr (kFastMath) {
-        return {math::fast_rcp(denominators.x), math::fast_rcp(denominators.y)};
-    } else {
-        return {1.0f / denominators.x, 1.0f / denominators.y};
-    }
-}
-
-template <bool kFastMath>
-CUTLASS_DEVICE float2 situ_tanh_f32x2(const float2& values) {
-    // Match FlashInfer: tanh(x) = 2 * sigmoid(2 * x) - 1.
-    const auto sigmoid = situ_sigmoid_f32x2<kFastMath>(
-        __fmul2_rn(values, {2.0f, 2.0f}));
-    return __fadd2_rn(__fmul2_rn(sigmoid, {2.0f, 2.0f}), {-1.0f, -1.0f});
-}
 
 // L1 activations, over the interleaved `gate` and `up` halves of the L1 output:
 //  - SwiGLU: `gate * sigmoid(alpha * gate) * (up + beta)`, clamping `gate` from above before SiLU and `up` on both sides
@@ -1436,17 +1415,17 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                                     const auto gate = ptx::cvt_bf16x2_to_fp32x2(bf16_gate);
                                     gated = __fmul2_rn(
                                         __fmul2_rn(
-                                            situ_tanh_f32x2<kFastMath>(
+                                            math::situ_tanh_f32x2<kFastMath>(
                                                 __fmul2_rn(gate, {kInvActivationAlpha, kInvActivationAlpha})),
                                             {kActivationAlpha, kActivationAlpha}),
-                                        situ_sigmoid_f32x2<kFastMath>(gate));
+                                        math::situ_sigmoid_f32x2<kFastMath>(gate));
 
                                     // A zero beta leaves FlashInfer's optional `situ_linear_beta` unset
                                     up = ptx::cvt_bf16x2_to_fp32x2(bf16_up);
                                     if constexpr (kActivationBeta > 0.0f) {
                                         constexpr float kInvActivationBeta = 1.0f / kActivationBeta;
                                         up = __fmul2_rn(
-                                            situ_tanh_f32x2<kFastMath>(
+                                            math::situ_tanh_f32x2<kFastMath>(
                                                 __fmul2_rn(up, {kInvActivationBeta, kInvActivationBeta})),
                                             {kActivationBeta, kActivationBeta});
                                     }
