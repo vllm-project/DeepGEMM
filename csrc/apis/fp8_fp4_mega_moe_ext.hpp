@@ -249,7 +249,6 @@ static void fp8_fp4_mega_moe_ext(
         }
     }
     DG_HOST_ASSERT(shared_bf16 or not x_bf16_opt.has_value());
-    DG_HOST_ASSERT(not use_trtllm_weights or num_shared_experts == 0 or shared_bf16);
 
     // Check stats counter
     if (cumulative_local_expert_recv_stats.has_value()) {
