@@ -231,8 +231,8 @@ def fp8_fp4_mega_moe(
     """Launch the default kernel, or the SM100 extension for ReLU² and per-expert output RMSNorm.
 
     ``weight_layout="trtllm"`` (extension only) takes TRT-LLM's MXFP4 ReLU² MoE weights as is: packed E2M1
-    ``[E, N, K / 2]`` and UE8M0 ``[E, N, K / 32]`` SFs, both 32-row shuffled, the SFs block-swizzled; BF16 shared
-    experts or none.
+    ``[E, N, K / 2]`` and UE8M0 ``[E, N, K / 32]`` SFs, both 32-row shuffled, the SFs block-swizzled; shared
+    experts keep the native layout.
 
     ``activation`` is ``swiglu`` (``gate * sigmoid(alpha * gate) * (up + beta)``), ``swiglustep``
     (SwiGLU with the clamp applied after SiLU, no shared experts) or ``situ`` (SM100 only).

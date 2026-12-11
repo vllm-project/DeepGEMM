@@ -218,7 +218,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     fp32_output = output_dtype == torch.float32
     assert not (fp32_output and is_bf16xbf16), 'FP32 output requires FP8/FP4 Mega MoE'
     use_trtllm_weights = args.weight_layout == 'trtllm'
-    assert not use_trtllm_weights or is_bf16xbf16 or (args.mma_type == 'fp8xfp4' and is_relu2 and (num_shared_experts == 0 or shared_bf16))
+    assert not use_trtllm_weights or is_bf16xbf16 or (args.mma_type == 'fp8xfp4' and is_relu2)
     assert not (is_bf16xbf16 and (args.post_expert_norm or use_trtllm_weights)) or num_shared_experts == 0
     assert not is_fp8_ext or (arch_major == 10 and not is_bf16xbf16)
     assert not shared_bf16 or (is_relu2 and num_shared_experts > 0)

@@ -148,8 +148,7 @@ sm100_fp8_fp4_mega_moe_ext_impl(
     DG_STATIC_ASSERT(kSharedBF16 or cute::is_same_v<shared_dtype_t, cutlass::float_e4m3_t>, "Invalid shared expert type");
     DG_STATIC_ASSERT(not kSharedBF16 or not kGatedActivation,
                      "BF16 shared experts run with ReLU^2 only");
-    DG_STATIC_ASSERT(not kUseTrtllmWeights or (not kGatedActivation and (not kHasShared or kSharedBF16)),
-                     "TRT-LLM weights run with ReLU^2 and no or BF16 shared experts");
+    DG_STATIC_ASSERT(not kUseTrtllmWeights or not kGatedActivation, "TRT-LLM weights run with ReLU^2");
 
     // Activation checks
     DG_STATIC_ASSERT(not kUseSiTU or (kActivationClamp == cute::numeric_limits<float>::infinity() and not kClampAfterSilu),

@@ -127,7 +127,7 @@ done
 "${run[@]}" --num-processes 8 --num-experts 256 --num-topk 8 --hidden 8192 \
     --intermediate-hidden 1024 --num-max-tokens-per-rank 256 --num-tokens 37 \
     --mma-type fp8xfp4 --activation relu2 --shared-dtype bf16 --post-expert-norm 1
-for shared in "--shared-dtype bf16" "--num-shared-experts 0"; do
+for shared in "--shared-dtype bf16" "--shared-dtype fp8" "--num-shared-experts 0"; do
     "${run[@]}" "${small[@]}" --mma-type fp8xfp4 --activation relu2 $shared \
         --post-expert-norm 1 --weight-layout trtllm
 done
