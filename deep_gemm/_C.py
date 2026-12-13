@@ -566,7 +566,9 @@ def sm90_fp8_fp4_mega_moe(
     activation_alpha=1.0,
     activation_beta=0.0,
     num_tokens_for_block_m=None,
+    split_stage_workspace=None,
 ):
+    split_acts, split_sf = split_stage_workspace if split_stage_workspace is not None else (None, None)
     return _torch_ops.sm90_fp8_fp4_mega_moe(
         y,
         l1_weights_tuple[0],
@@ -591,6 +593,8 @@ def sm90_fp8_fp4_mega_moe(
         activation_alpha,
         activation_beta,
         num_tokens_for_block_m,
+        split_acts,
+        split_sf,
     )
 
 

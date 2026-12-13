@@ -250,7 +250,13 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         activation=args.activation,
         shared_dtype=torch.bfloat16 if shared_bf16 else None,
         with_post_expert_norm=with_per_expert_norm,
+        split_stages=args.split_stages,
     )
+    if args.split_stages:
+        # Share the input and dispatch storage. Only the two-stage launch has a local intermediate pool.
+        single_buffer = deep_gemm.get_symm_buffer_for_mega_moe(
+            group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+            num_shared_experts=num_shared_experts, mma_type=args.mma_type, activation=args.activation, base=buffer)
     # Ranks choose one BLOCK_M from the mean tokens per rank: always on SM90, with `--block-m-hint` on SM100
     num_tokens_for_block_m = None
     if arch_major == 9 or args.block_m_hint:
@@ -407,7 +413,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         buffer.topk_idx[:num_tokens].copy_(topk_idx)
         buffer.topk_weights[:num_tokens].copy_(topk_weights)
 
-    def run_fused(weight_layout: str = args.weight_layout, with_block_m_hint: bool = True):
+    def run_fused(weight_layout: str = args.weight_layout, with_block_m_hint: bool = True, sym_buffer=buffer):
         cumulative_local_expert_recv_stats_fused.copy_(initial_cumulative_local_expert_recv_stats_fused)
         copy_inputs_to_buffer(with_block_m_hint)
 
@@ -417,7 +423,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             y=y,
             l1_weights=trtllm_l1_weights if is_trtllm else transformed_l1_weights,
             l2_weights=trtllm_l2_weights if is_trtllm else transformed_l2_weights,
-            sym_buffer=buffer,
+            sym_buffer=sym_buffer,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats_fused,
             activation=args.activation,
             activation_clamp=args.activation_clamp,
@@ -524,7 +530,17 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     dist_print('Running correctness tests:', once_in_node=True)
     for i in range(num_correctness_tests):
         create_inputs()
+        if args.split_stages:
+            # Check that M128 actually uses the pool and smaller tiles leave it untouched.
+            first_scale = buffer.split_stage_workspace[1][0, 0]
+            first_scale.fill_(float('nan'))
         fused_y, fused_stats = (t.clone() for t in run_fused())
+        if args.split_stages:
+            received = (fused_stats != initial_cumulative_local_expert_recv_stats_fused).any().item()
+            assert torch.isfinite(first_scale).item() == (block_m == 128 and received)
+            single_y, single_stats = run_fused(sym_buffer=single_buffer)
+            assert torch.equal(fused_y, single_y), 'Two-stage output differs from the single kernel'
+            assert torch.equal(fused_stats, single_stats), 'Two-stage receive counts differ from the single kernel'
         assert torch.equal(run_fused()[0], fused_y), 'Relaunch is not bit-identical'
         if use_trtllm_weights:
             assert torch.equal(run_fused('native')[0], fused_y), 'TRT-LLM weights differ from native weights'
@@ -540,7 +556,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         assert diff < max_diff and max_token_diff < max_token_diff_limit, f'calc_diff={diff}, max_token_diff={max_token_diff}'
         if (i + 1) % 100 == 0 or i == num_correctness_tests - 1:
             dist_print(f' > Correctness test #{i + 1}/{num_correctness_tests} passed', once_in_node=True)
-    if is_fp8_ext or args.check_block_m_hint:
+    if is_fp8_ext or args.check_block_m_hint or args.split_stages:
         # Keep graph addresses fixed while the same token changes destination rank.
         original = topk_idx.clone()
         shift = num_experts_per_rank if num_ranks > 1 else 1
@@ -562,6 +578,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # Exit
     dist.barrier()
+    if args.split_stages:
+        single_buffer.destroy()
     buffer.destroy()
     dist.destroy_process_group()
 
@@ -602,6 +620,8 @@ if __name__ == '__main__':
                         help='SM100: require the hint to change some rank\'s BLOCK_M, and replay the hinted launch in a '
                              'CUDA graph')
     parser.add_argument('--hot-routing', action='store_true', help='Route an entire batch to one expert and require ring wrap')
+    parser.add_argument('--split-stages', action='store_true',
+                        help='SM90 FP8 x FP8: compare the optional two-stage path to the single kernel and replay a graph')
     parser.add_argument('--weight-layout', type=str, default='native', choices=('native', 'trtllm'),
                         help='BF16 or MXFP4 ReLU^2: weights as `transform_weights_for_mega_moe` or TensorRT-LLM leaves them')
 

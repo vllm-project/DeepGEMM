@@ -70,7 +70,10 @@ class SymmBuffer(MegaMoEInferenceSymmetricBuffer):
                 activation: str = 'swiglu',
                 base: Optional[SymmetricBuffer] = None,
                 shared_dtype: Optional[torch.dtype] = None,
-                with_post_expert_norm: bool = False):
+                with_post_expert_norm: bool = False,
+                split_stages: bool = False):
+        if split_stages and (mma_type != 'fp8xfp8' or num_shared_experts not in (0, 1) or not _is_sm90()):
+            raise ValueError('split_stages requires SM90 FP8 x FP8 with zero or one shared expert')
         if mma_type == 'fp4xfp4':
             assert shared_dtype is None and not with_post_expert_norm
             return FP4SymmBuffer(group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
@@ -86,7 +89,8 @@ class SymmBuffer(MegaMoEInferenceSymmetricBuffer):
                  activation: str = 'swiglu',
                  base: Optional[SymmetricBuffer] = None,
                  shared_dtype: Optional[torch.dtype] = None,
-                 with_post_expert_norm: bool = False) -> None:
+                 with_post_expert_norm: bool = False,
+                 split_stages: bool = False) -> None:
         # Align token count
         num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe())
 
@@ -133,6 +137,22 @@ class SymmBuffer(MegaMoEInferenceSymmetricBuffer):
          self.l1_acts, self.l1_acts_sf,
          self.l2_acts, self.l2_acts_sf) = slice_input_buffers(self.buffer)
 
+        # Only the routed FC1 outputs need to survive across launches. Keep dispatch in its symmetric ring.
+        self.split_stage_workspace = None
+        if split_stages:
+            local_experts = num_experts // group.size()
+            max_routes = num_max_tokens_per_rank * group.size() * min(num_topk, local_experts)
+            # Each local expert starts on its own 128-row tile. Scales are M-major, one per 128 channels.
+            rows = align(max_routes + local_experts * 127, 128)
+            self.split_stage_workspace = (
+                torch.empty((rows, intermediate_hidden), dtype=torch.float8_e4m3fn, device=self.buffer.device),
+                torch.empty_strided((rows, intermediate_hidden // 128), (1, rows), dtype=torch.float32, device=self.buffer.device),
+            )
+
+    def destroy(self) -> None:
+        self.split_stage_workspace = None
+        super().destroy()
+
 
 def get_symm_buffer_for_mega_moe(
     group: dist.ProcessGroup,
@@ -145,8 +165,15 @@ def get_symm_buffer_for_mega_moe(
     activation: str = 'swiglu',
     base: Optional[SymmetricBuffer] = None,
     shared_dtype: Optional[torch.dtype] = None,
-    with_post_expert_norm: bool = False
+    with_post_expert_norm: bool = False,
+    split_stages: bool = False
 ) -> Union[SymmBuffer, FP4SymmBuffer]:
+    """Allocate a Mega MoE buffer, optionally with a local, full-size FP8 intermediate pool.
+
+    On SM90 with FP8 routed weights and at most one shared expert, ``split_stages=True`` runs
+    routed FC1 and FC2 in separate kernels for BLOCK_M=128. Smaller tiles use the fused kernel.
+    All ranks must agree on this flag and the token count used to choose BLOCK_M.
+    """
     # Check the legacy dispatch flag against the explicit MMA type.
     if use_fp8_dispatch is not None:
         assert use_fp8_dispatch == (mma_type.split('x')[0] == 'fp8')
@@ -161,7 +188,7 @@ def get_symm_buffer_for_mega_moe(
         hidden, intermediate_hidden,
         num_shared_experts,
         mma_type=mma_type, activation=activation, base=base, shared_dtype=shared_dtype,
-        with_post_expert_norm=with_post_expert_norm
+        with_post_expert_norm=with_post_expert_norm, split_stages=split_stages
     )
 
 
@@ -284,7 +311,7 @@ def fp8_fp4_mega_moe(
         activation, activation_clamp,
         fast_math,
         activation_alpha, activation_beta,
-        num_tokens_for_block_m
+        num_tokens_for_block_m, sym_buffer.split_stage_workspace
     )
 
 
