@@ -150,10 +150,10 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
             }
             if constexpr (kSecond) {
                 for (uint32_t ch = 0; ch < 4; ++ch) {
-                    smem.send_full[ch].init(2);
-                    smem.send_empty[ch].init(1);
+                    smem.send_full[ch].init(64);
+                    smem.send_empty[ch].init(32);
                 }
-                smem.send_drained.init(4);
+                smem.send_drained.init(128);
             }
         }
         cutlass::arch::fence_barrier_init();
@@ -239,7 +239,7 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
                             (g * 2 + c) * 1024 + row * 128 + ((lane_idx % 8) ^ row) * 16));
                     }
             __syncwarp();
-            if (lane_idx == 0) smem.send_empty[ch].arrive();
+            smem.send_empty[ch].arrive();
             float4* dst_ptr = nullptr;
             // base_row already includes r*8; valid_m is relative to ch*32.
             const uint32_t source_row = (lane_idx / 8) * 16 + lane_idx % 8;
@@ -267,7 +267,7 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
         }
         __threadfence_system();
         __syncwarp();
-        if (lane_idx == 0) smem.send_drained.arrive();
+        smem.send_drained.arrive();
     } else if (kFirst && warp_idx < kNumDispatchWarps) {
         cutlass::arch::warpgroup_reg_dealloc<kNumDispatchRegisters>();
         const auto sync_dispatch = [] { ordered_ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); };
@@ -800,7 +800,7 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
                     if ((math_warp_idx & 1) == 0 && lane_idx == 0)
                         smem.send_meta[ch] = {m_idx + ch * 32 + r * 8, valid_m - ch * 32, n_block_idx, 0};
                     __syncwarp();
-                    if (lane_idx == 0) smem.send_full[ch].arrive();
+                    smem.send_full[ch].arrive();
                     send_phase ^= 1;
                     __syncwarp();
                 }
@@ -853,7 +853,7 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
             smem.send_empty[ch].wait(send_phase ^ 1);
             if ((math_warp_idx & 1) == 0 && lane_idx == 0) smem.send_meta[ch].done = 1u;
             __syncwarp();
-            if (lane_idx == 0) smem.send_full[ch].arrive();
+            smem.send_full[ch].arrive();
             smem.send_drained.wait(0);
             sync_epilogue();
             // Reuse shared memory from the start up to `peer_amax`
