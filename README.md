@@ -172,6 +172,7 @@ buffer, pass the two BF16 shared weights directly, and supply the contiguous,
 CUDA graph replay.
 
 On SM90, `fp8_fp4_mega_moe` takes FP4 or FP8 routed weights (`mma_type='fp8xfp4'` or `'fp8xfp8'`) with `swiglu` or `swiglustep`; `situ` requires FP4 routed weights.
+MXFP4 and NVFP4 use the same SM90 SiTU epilogue; `fast_math` does not select a different SiTU approximation on Hopper.
 For `activation='situ'`, the legacy Python API accepts `situ_beta` and `situ_linear_beta` as aliases for
 `activation_alpha` and `activation_beta`. Conflicting values or aliases on other activations raise `ValueError`.
 Its recipe is `(1, 1, 128)`, the default there: `buffer.x_sf` holds one FP32 scale `amax / 448` per 128 channels, as the bits of each word.

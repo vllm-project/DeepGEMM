@@ -12,7 +12,6 @@
 #include <cutlass/arch/reg_reconfig.h>
 
 #include <deep_gemm/common/math.cuh>
-#include <deep_gemm/common/situ.cuh>
 #include <deep_gemm/common/sm90_nvfp4_dequant.cuh>
 #include <deep_gemm/common/tma_copy.cuh>
 #include <deep_gemm/common/utils.cuh>
@@ -1378,11 +1377,12 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     ptx::fence_proxy_async_global();
                 }
 
-                // Apply the gated activation and the route weight (1 for shared experts).
-                const auto apply_activation = [&](const float2& gate_accum, const float2& up_accum, const float2& weights) {
+                // Apply SwiGLU and top-k weights (1 for shared experts): gate * sigmoid(alpha * gate) * (up + beta) * weight
+                // SiTU: softcap(gate, alpha) * sigmoid(gate) * softcap(up, beta) * weight
+                const auto apply_swiglu = [&](const float2& gate_accum, const float2& up_accum, const float2& weights) {
                     auto bf16_gate = __float22bfloat162_rn(gate_accum);
                     auto bf16_up = __float22bfloat162_rn(up_accum);
-                    if constexpr (kActivation == MegaMoEActivation::kSiTU and kRoutedNVFP4) {
+                    if constexpr (kActivation == MegaMoEActivation::kSiTU) {
                         const auto gate = __bfloat1622float2(bf16_gate), up = __bfloat1622float2(bf16_up);
                         return float2{situ<kActivationAlpha, kActivationBeta>(gate.x, up.x, weights.x),
                                       situ<kActivationAlpha, kActivationBeta>(gate.y, up.y, weights.y)};
@@ -1396,19 +1396,8 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         bf16_up = __hmin2(bf16_up, {kActivationClamp, kActivationClamp});
                     }
 
-                    const auto gate = __bfloat1622float2(bf16_gate);
-                    if constexpr (kActivation == MegaMoEActivation::kSiTU and not kRoutedNVFP4) {
-                        const auto t = math::situ_tanh_f32x2<kFastMath>({gate.x / kActivationAlpha, gate.y / kActivationAlpha});
-                        const auto sigmoid = math::situ_sigmoid_f32x2<kFastMath>(gate);
-                        auto up = __bfloat1622float2(bf16_up);
-                        if constexpr (kActivationBeta > 0.0f) {
-                            const auto u = math::situ_tanh_f32x2<kFastMath>({up.x / kActivationBeta, up.y / kActivationBeta});
-                            up = {u.x * kActivationBeta, u.y * kActivationBeta};
-                        }
-                        return float2{t.x * kActivationAlpha * sigmoid.x * up.x * weights.x,
-                                      t.y * kActivationAlpha * sigmoid.y * up.y * weights.y};
-                    }
                     // SwiGLU
+                    const auto gate = __bfloat1622float2(bf16_gate);
                     auto sigmoid_input = gate;
                     if constexpr (kActivationAlpha != 1.0f)
                         sigmoid_input = {sigmoid_input.x * kActivationAlpha, sigmoid_input.y * kActivationAlpha};
@@ -1459,7 +1448,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         amax[r] = 0.0f;
                         #pragma unroll
                         for (uint32_t i = 0; i < kNumThreadChannelPairs; ++ i) {
-                            activations[r][i] = apply_activation({final_accum[0][i * 8 + r * 2 + 0], final_accum[0][i * 8 + r * 2 + 1]},
+                            activations[r][i] = apply_swiglu({final_accum[0][i * 8 + r * 2 + 0], final_accum[0][i * 8 + r * 2 + 1]},
                                                              {final_accum[0][i * 8 + r * 2 + 4], final_accum[0][i * 8 + r * 2 + 5]},
                                                              {weight, weight});
                             amax[r] = fmaxf(amax[r], fmaxf(fabsf(activations[r][i].x), fabsf(activations[r][i].y)));
@@ -1536,7 +1525,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
 
                     #pragma unroll
                     for (uint32_t t = 0; t < kNumRowTiles; ++ t) {
-                        activations[t][i] = apply_activation({final_accum[t][i * 4 + 0], final_accum[t][i * 4 + 1]},
+                        activations[t][i] = apply_swiglu({final_accum[t][i * 4 + 0], final_accum[t][i * 4 + 1]},
                                                          {final_accum[t][i * 4 + 2], final_accum[t][i * 4 + 3]}, weights);
                     }
                 }
