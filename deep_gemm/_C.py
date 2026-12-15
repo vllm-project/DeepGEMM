@@ -534,7 +534,7 @@ def fp8_fp4_mega_moe_ext(
         num_tokens_for_block_m)
 
 
-# Fork: the SM90 kernel on its frozen layout (see `AI/mega-moe-fork.md`)
+# SM90 uses its own buffer layout (see `AI/mega-moe-fork.md`).
 def get_symm_buffer_size_for_sm90_mega_moe(
     num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
     mma_type, activation, num_shared_experts=0, with_post_expert_norm=False,

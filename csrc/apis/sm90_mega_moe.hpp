@@ -1,7 +1,6 @@
 #pragma once
 
-// Fork-only SM90 Mega MoE host code (see `AI/mega-moe-fork.md`): sizing, slicing and launch of
-// `sm90_fp8_fp4_mega_moe` on the frozen pre-inference layout (`layout::`, `sched::`)
+// SM90 uses the pre-inference layout and scheduler (see `AI/mega-moe-fork.md`).
 
 #include <torch/csrc/stable/library.h>
 #include <torch/csrc/stable/ops.h>
@@ -18,8 +17,7 @@
 #include <deep_gemm/scheduler/mega_moe.cuh>
 
 #include "../runtime/runtime.hpp"
-// NOTES: the SM90 heuristics go first, as `impls/sm90_fp8_fp4_mega_moe.hpp` (byte-identical to the frozen SM90 code)
-// expects them from its `heuristics/mega_moe.hpp` include
+// The launcher needs the SM90 heuristics but only includes the generic header.
 #include "../jit_kernels/heuristics/mega_moe_sm90.hpp"
 #include "../jit_kernels/impls/sm90_fp8_fp4_mega_moe.hpp"
 #include "mega_moe_inference.hpp"

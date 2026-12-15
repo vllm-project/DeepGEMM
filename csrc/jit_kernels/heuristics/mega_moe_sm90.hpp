@@ -1,8 +1,6 @@
 #pragma once
 
-// Frozen SM90 Mega MoE heuristics on `layout/mega_moe.cuh` and `scheduler/mega_moe.cuh` (fork-only, see
-// `AI/mega-moe-fork.md`). The MMA-kind helpers come from upstream's `mega_moe_inference.hpp`.
-// NOTES: `impls/sm90_fp8_fp4_mega_moe.hpp` stays byte-identical, so `apis/sm90_mega_moe.hpp` includes this header first
+// The MMA-kind helpers come from upstream's `mega_moe_inference.hpp`.
 
 #include <algorithm>
 #include <cmath>
