@@ -15,8 +15,9 @@ template <
     uint32_t kNumRingTokens, uint32_t kNumSFRingTokens, uint32_t kNumBytesPerPull,
     uint32_t kNumSMs, uint32_t kNumRanks, float kActivationClamp, bool kClampAfterSilu,
     float kActivationAlpha, float kActivationBeta, bool kFastMath,
-    sched::BlockPhase kOnlyPhase, uint32_t kSplitRows>
-CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_impl(
+    sched::BlockPhase kOnlyPhase, uint32_t kSplitRows, uint32_t BLOCK_N>
+CUTLASS_GLOBAL __launch_bounds__((BLOCK_N == 256 && kOnlyPhase == sched::BlockPhase::Linear1 ? 384 : 512), 1)
+void sm90_fp8_fp4_mega_moe_two_stage_impl(
     void* y, int* cumulative_local_expert_recv_stats, const uint32_t num_tokens,
     const __grid_constant__ layout::SymBuffer<kNumRanks> sym_buffer,
     const __grid_constant__ cute::TmaDescriptor tensor_map_l1_acts,
@@ -45,9 +46,17 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
     static_assert(kFirst || kSecond);
     static_assert(kNumSharedExperts <= 1 && kNumExperts % kNumRanks == 0);
     constexpr bool kHasShared = kNumSharedExperts == 1;
-    constexpr uint32_t BLOCK_M = 128, BLOCK_N = 128, BLOCK_K = 128, SF_BLOCK_M = 128;
-    constexpr uint32_t kNumKBlocksPerStage = 2, kNumStages = 3;
-    constexpr uint32_t kNumDispatchThreads = 128, kNumNonMathThreads = 128, kNumMathThreads = 256;
+    constexpr bool kWide = BLOCK_N == 256;
+    static_assert(BLOCK_N == 128 || (kWide && !kHasShared));
+    // Wide FC1 uses two dispatch warps, one TMA warp and one scheduler warp.
+    // FC2 always has four sender warps and separate A and B loaders.
+    constexpr bool kSingleProducer = kFirst && kWide;
+    constexpr uint32_t BLOCK_M = 128, BLOCK_K = 128, SF_BLOCK_M = 128;
+    constexpr uint32_t kNumKBlocksPerStage = kWide ? 1 : 2, kNumStages = kWide ? 4 : 3;
+    constexpr uint32_t kNumDispatchThreads = kSingleProducer ? 64 : 128;
+    constexpr uint32_t kNumNonMathThreads = kNumDispatchThreads, kNumMathThreads = 256;
+    static_assert(kNumRanks <= kNumDispatchThreads);
+    static_assert(kHidden % (2 * BLOCK_N) == 0 && kIntermediateHidden % BLOCK_N == 0);
     constexpr uint32_t kNumDispatchWarps = kNumDispatchThreads / 32, kNumMathWarps = kNumMathThreads / 32;
     constexpr uint32_t kNumTokensPerWarp = 32 / kNumTopk, kNumExpertsPerRank = kNumExperts / kNumRanks;
     constexpr uint32_t kNumRingBlocks = kNumRingTokens / BLOCK_M;
@@ -75,18 +84,28 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
         kNumRanks, kNumExperts, kNumMaxTokensPerRank, kNumTopk, kNumRingTokens, kNumSFRingTokens, true, kNumSharedExperts);
     const auto workspace = buffer.workspace;
     const auto transform_sf_token_idx = [](uint32_t idx) { return (idx % 32) * 4 + idx / 32; };
-    // Each math warpgroup owns 64 token rows against all 128 FP8 weight rows.
-    using WGMMA = typename mma::sm90::FP8MMASelector<BLOCK_N>::type;
+    // Each math warpgroup owns 64 rows. Reuse one N128 temporary across
+    // the width of the tile and promote each K128 partial separately.
+    using WGMMA = typename mma::sm90::FP8MMASelector<128>::type;
     using fp8_t = cutlass::float_e4m3_t;
-    static_assert(WGMMA::M * 2 == BLOCK_M && WGMMA::N == BLOCK_N);
+    constexpr uint32_t kNumFragments = BLOCK_N / WGMMA::N;
+    constexpr uint32_t kFinalRegs = kNumFragments * WGMMA::kNumAccum;
+    static_assert(WGMMA::M * 2 == BLOCK_M && WGMMA::N * kNumFragments == BLOCK_N);
     constexpr uint32_t kNumWGMMAsPerTile = BLOCK_K / WGMMA::K;
     constexpr uint32_t kSwizzle = 128, kNumBankGroupBytes = 16;
     constexpr uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2;
     constexpr uint32_t kNumL2StoreRowBytes = WGMMA::M * sizeof(nv_bfloat16);
     constexpr uint32_t kNumScheduleStages = 2, kNumAmaxSlots = 2;
     constexpr uint32_t kNumInputSlots = kNumKBlocksPerStage * kNumStages;
-    constexpr bool kHasPartialKStage = ((kFirst ? kHidden : kIntermediateHidden) / BLOCK_K) % 2 ||
-                                       (kFirst && kHasShared && (L2_SHAPE_K / BLOCK_K) % 2);
+    constexpr bool kHasPartialKStage = !kWide && (((kFirst ? kHidden : kIntermediateHidden) / BLOCK_K) % 2 ||
+                                                (kFirst && kHasShared && (L2_SHAPE_K / BLOCK_K) % 2));
+    // Bound the outstanding rows of all dispatch warps, one partial block
+    // per local expert and one complete M block before wrapping the ring.
+    constexpr uint32_t kPullBatch = 8;
+    constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
+    constexpr bool kBatchPull = kSingleProducer && kHidden == 4096 && kNumBytesPerPull == kHidden &&
+        kNumRingTokens > kPullBatch * kNumGlobalWarps + (kNumExpertsPerRank + 1) * BLOCK_M;
+    static_assert(!kBatchPull || kSplitRows < 0x80000000u);
     constexpr uint32_t kSharedMemoryAlignment = 1024;
     extern __shared__ __align__(kSharedMemoryAlignment) uint8_t smem_buffer[];
 
@@ -97,23 +116,26 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
         union alignas(kSharedMemoryAlignment) {
             fp8_t l1[BLOCK_M * L1_OUT_BLOCK_N];
             nv_bfloat16 l2[kNumMathWarps * 8 * WGMMA::M];
-            nv_bfloat16 send[kSecond ? 4 : 1][kSecond ? 16 * BLOCK_N : 1];
+            nv_bfloat16 send[kSecond ? 4 : 1][kSecond ? 16 * WGMMA::N : 1];
         } smem_d;
         alignas(kSharedMemoryAlignment) fp8_t smem_a[kNumInputSlots][BLOCK_M * BLOCK_K];
         alignas(kSharedMemoryAlignment) fp8_t smem_b[kNumInputSlots][BLOCK_N * BLOCK_K];
         uint32_t smem_sfa[kNumInputSlots][SF_BLOCK_M];
         alignas(128) uint32_t smem_sfb[kNumInputSlots][layout::kNumBlockSFStageWords];
-        float peer_amax[kFirst ? kNumAmaxSlots : 1][kFirst ? BLOCK_M : 1];
         task_info_t task_infos[kNumScheduleStages];
         Barrier dispatch_barriers[kFirst ? kNumDispatchWarps : 1];
         Barrier full_barriers[kNumStages], empty_barriers[kNumStages];
-        Barrier peer_amax_full_barriers[kFirst ? kNumAmaxSlots : 1];
         Barrier combine_barriers[kSecond ? kNumMathWarps * 2 : 1];
         Barrier task_info_full_barriers[kNumScheduleStages], task_info_empty_barriers[kNumScheduleStages];
         SendMeta send_meta[kSecond ? 4 : 1];
         Barrier send_full[kSecond ? 4 : 1], send_empty[kSecond ? 4 : 1], send_drained;
+        union {
+            uint32_t pending[kBatchPull ? kNumDispatchWarps * kPullBatch : 1];
+            float peer_amax[kFirst && !kWide ? kNumAmaxSlots : 1][kFirst && !kWide ? BLOCK_M : 1];
+        };
+        Barrier peer_amax_full_barriers[kFirst && !kWide ? kNumAmaxSlots : 1];
     };
-    constexpr uint32_t kNumReusableSmemBytes = offsetof(SharedStorage, peer_amax);
+    constexpr uint32_t kNumReusableSmemBytes = offsetof(SharedStorage, task_infos);
     static_assert(kFirst || kNumReusableSmemBytes >= 196608);
     static_assert(offsetof(SharedStorage, smem_sfb) % 128 == 0 && sizeof(SharedStorage::smem_sfb[0]) % 128 == 0);
     static_assert(sizeof(SharedStorage) <= 232448);
@@ -134,13 +156,13 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
     } else if (warp_idx == 2) {
         if (cute::elect_one_sync()) {
             for (uint32_t i = 0; i < kNumStages; ++i) {
-                smem.full_barriers[i].init(2);  // Separate activation and weight TMA warps.
+                smem.full_barriers[i].init(kSingleProducer ? 1 : 2);
                 smem.empty_barriers[i].init(kNumMathWarps);
             }
-            if constexpr (kFirst) {
+            if constexpr (kFirst && !kWide) {
                 for (uint32_t i = 0; i < kNumAmaxSlots; ++i)
                     smem.peer_amax_full_barriers[i].init(1);
-            } else {
+            } else if constexpr (kSecond) {
                 for (uint32_t i = 0; i < kNumMathWarps * 2; ++i)
                     smem.combine_barriers[i].init(1);
             }
@@ -173,8 +195,10 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
     };
     constexpr uint32_t kDispatchBarrierIdx = 0, kDispatchWithMathBarrierIdx = 1, kMathFullBarrierIdx = 2;
     constexpr uint32_t kBeforeDispatchPullBarrierTag = 1, kAfterWorkspaceCleanBarrierTag = 2;
-    constexpr uint32_t kNumDispatchRegisters = kFirst ? 72 : 64;
-    constexpr uint32_t kNumNonMathRegisters = 48, kNumMathRegisters = 192;
+    // Wide FC1 shares one producer warpgroup between dispatch, TMA and scheduling.
+    constexpr uint32_t kNumDispatchRegisters = kWide ? 56 : (kFirst ? 72 : 64);
+    constexpr uint32_t kNumNonMathRegisters = kSingleProducer ? kNumDispatchRegisters : (kWide ? 32 : 48);
+    constexpr uint32_t kNumMathRegisters = kWide ? (kFirst ? 224 : 208) : 192;
     static_assert(kNumDispatchRegisters * kNumDispatchThreads + kNumNonMathRegisters * kNumNonMathThreads +
                   kNumMathRegisters * kNumMathThreads <= 64512);
     constexpr uint32_t kDispatchGridSyncIndex = 0, kMathGridSyncIndex = 1;
@@ -196,7 +220,7 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
         constexpr uint32_t kNumSFBBoxWords = layout::kNumBlockSFWords;
         tma::copy<kNumSFBBoxWords, 1, 0>(
             tensor_map_sfb_ptr, &smem.full_barriers[stage_idx], smem.smem_sfb[slot_idx],
-            n_block_idx & ~(kNumSFBBoxWords - 1), expert_idx * num_k_blocks + k_block_idx);
+            (n_block_idx * kNumFragments) & ~(kNumSFBBoxWords - 1), expert_idx * num_k_blocks + k_block_idx);
         return BLOCK_N * BLOCK_K + kNumSFBBoxWords * static_cast<uint32_t>(sizeof(uint32_t));
     };
     const auto produce = [&](uint32_t blocks, const auto& load) {
@@ -215,14 +239,14 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
             __syncwarp();
         }
     };
-    if (kSecond && warp_idx < kNumDispatchWarps) {
-        cutlass::arch::warpgroup_reg_dealloc<kNumDispatchRegisters>();
+
+    const auto send_outputs = [&]() {
         const uint32_t ch = warp_idx;
         uint32_t recv_phase = 0;
         while (true) {
             smem.send_full[ch].wait(recv_phase);
             const auto meta = smem.send_meta[ch];
-            if (meta.done) break;
+            if (meta.done == 1) break;
 
             // Copy the entire channel into registers before giving its SMEM back.
             // [group][c][row][column]: groups map to original rows 0..7 and 16..23.
@@ -248,7 +272,7 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
                 const auto [rank, token, topk] = *workspace.get_token_src_metadata_ptr(meta.base_row + source_row);
                 const auto dst = buffer.combine_token_buffer.get_rank_buffer(topk).get_data_buffer(token);
                 dst_ptr = sym_buffer.map(math::advance_ptr<float4>(dst.get_base_ptr(),
-                    meta.n_block * BLOCK_N * static_cast<uint32_t>(sizeof(nv_bfloat16))), rank);
+                    meta.n_block * WGMMA::N * static_cast<uint32_t>(sizeof(nv_bfloat16))), rank);
             }
             #pragma unroll
             for (uint32_t g = 0; g < 2; ++g)
@@ -268,8 +292,8 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
         __threadfence_system();
         __syncwarp();
         smem.send_drained.arrive();
-    } else if (kFirst && warp_idx < kNumDispatchWarps) {
-        cutlass::arch::warpgroup_reg_dealloc<kNumDispatchRegisters>();
+    };
+    const auto dispatch = [&]() {
         const auto sync_dispatch = [] { ordered_ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); };
         DG_STATIC_ASSERT(kNumTopk <= 32, "Invalid number of topk");
         constexpr uint32_t kNumActivateLanes = kNumTokensPerWarp * kNumTopk;
@@ -341,7 +365,24 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
         int current_expert_idx = -1;
         cute::array<uint32_t, kNumRanksPerLane> stored_rank_count{};
         uint32_t expert_start_idx = 0, expert_end_idx = 0, expert_pool_block_offset = 0;
-        constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
+        // Lane zero issues the stores and publishes a batch after the last
+        // store completes. A set high bit credits the padding of an expert tail.
+        uint32_t held_count = 0;
+        auto* const pending = smem.pending + (kBatchPull ? warp_idx * kPullBatch : 0);
+        const auto publish_rows = [&]() {
+            if (!held_count) return;
+            ptx::tma_store_wait<0>();
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+            #pragma unroll 1
+            for (uint32_t j = 0; j < held_count; ++j) {
+                const uint32_t word = pending[j];
+                const uint32_t row = word & 0x7fffffffu;
+                const uint32_t add = (word >> 31) ? BLOCK_M - row % BLOCK_M : 1u;
+                auto* count = workspace.get_l1_full_count_ptr((row / BLOCK_M) % kNumRingBlocks);
+                asm volatile("red.relaxed.gpu.global.add.u32 [%0], %1;" :: "l"(count), "r"(add) : "memory");
+            }
+            held_count = 0;
+        };
         for (uint32_t token_idx = sm_idx * kNumDispatchWarps + warp_idx; ; token_idx += kNumGlobalWarps) {
             int old_expert_idx = current_expert_idx;
             while (token_idx >= expert_end_idx) {
@@ -416,6 +457,12 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
             const auto l1_empty_count_target = (pool_block_idx / kNumRingBlocks) * kNumL1BlockNs;
             if (l1_empty_count_target > 0) {
                 const auto empty_ptr = workspace.get_l1_empty_count_ptr(ring_block_idx);
+                if constexpr (kBatchPull) {
+                    // Never block FC1 on an arrival held by a warp waiting for FC1 itself.
+                    if (lane_idx == 0 && ptx::ld_volatile(empty_ptr) < l1_empty_count_target)
+                        publish_rows();
+                    __syncwarp();
+                }
                 constexpr uint32_t kRingSlotPollSleepNs = 8000;
                 while (ptx::ld_volatile(empty_ptr) < l1_empty_count_target)
                     asm volatile("nanosleep.u32 %0;" :: "r"(kRingSlotPollSleepNs));
@@ -425,19 +472,21 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
             const auto src_base_ptr = sym_buffer.map(
                 buffer.input_token_buffer.get_data_buffer(src_token_idx).get_base_ptr(), current_rank_in_expert_idx);
             const auto dst_base_ptr = buffer.l1_token_buffer.get_data_buffer(pool_token_idx % kNumRingTokens).get_base_ptr();
-            const auto issue_and_wait_pull_store = [&](const uint32_t& i) {
+            const auto issue_pull_store = [&](const uint32_t& i) {
                 ptx::mbarrier_wait_and_flip_phase(pull_mbarrier, pull_mbarrier_phase);
                 asm volatile("" ::: "memory");
                 ptx::tma_store_1d(math::advance_ptr(dst_base_ptr, i * kNumBytesPerPull), pull_buffer, kNumBytesPerPull);
                 cute::tma_store_arrive();
-                ptx::tma_store_wait<0>();
+                if constexpr (!kBatchPull) ptx::tma_store_wait<0>();
             };
-            if (cute::elect_one_sync()) {
+            if (kBatchPull ? lane_idx == 0 : cute::elect_one_sync()) {
+                // Only the SMEM read must finish before the next remote load can overwrite it.
+                if constexpr (kBatchPull) cute::tma_store_wait<0>();
                 #pragma unroll
                 for (uint32_t i = 0; i < kNumChunks; ++i) {
                     ptx::tma_load_1d(pull_buffer, math::advance_ptr(src_base_ptr, i * kNumBytesPerPull), pull_mbarrier, kNumBytesPerPull);
                     ptx::mbarrier_arrive_and_set_tx(pull_mbarrier, kNumBytesPerPull);
-                    if (i + 1 < kNumChunks) issue_and_wait_pull_store(i);
+                    if (i + 1 < kNumChunks) issue_pull_store(i);
                 }
             }
             __syncwarp();
@@ -457,21 +506,36 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
                 if (j < kNumSFUint32) local_sf_ptr[j * kNumSFRingTokens + sf_ring_token_idx] = remote_sf_ptr[j];
             }
             __syncwarp();
-            if (cute::elect_one_sync()) {
+            if (kBatchPull ? lane_idx == 0 : cute::elect_one_sync()) {
                 *buffer.l1_topk_weights_buffer.get_data_buffer(pool_token_idx % kNumRingTokens).template get_base_ptr<float>() = weight;
 
                 *workspace.get_token_src_metadata_ptr(pool_token_idx) =
                     {current_rank_in_expert_idx, src_token_idx, src_token_topk_idx % kNumTopk};
 
-                issue_and_wait_pull_store(kNumChunks - 1);
                 const bool is_last_token = (token_idx == expert_end_idx - 1);
-                ordered_ptx::red_add_rel(workspace.get_l1_full_count_ptr(ring_block_idx), is_last_token ? BLOCK_M - token_idx_in_block : 1u);
+                if constexpr (kBatchPull) {
+                    // Start with one row to feed the first tiles, then double the batch.
+                    constexpr uint32_t stride = kNumGlobalWarps * 8u;
+                    const uint32_t limit = cute::min(kPullBatch, 1u << cute::min(4u, token_idx / stride));
+                    if (held_count >= limit) publish_rows();
+                    issue_pull_store(0);
+                    pending[held_count] = pool_token_idx | (uint32_t(is_last_token) << 31);
+                    ++held_count;
+                } else {
+                    issue_pull_store(kNumChunks - 1);
+                    ordered_ptx::red_add_rel(workspace.get_l1_full_count_ptr(ring_block_idx),
+                                             is_last_token ? BLOCK_M - token_idx_in_block : 1u);
+                }
             }
             __syncwarp();
         }
-    } else if (warp_idx == kNumDispatchWarps) {
+        if constexpr (kBatchPull) {
+            if (lane_idx == 0) publish_rows();
+            __syncwarp();
+        }
+    };
+    const auto load_activations = [&]() {
         // Activation TMA warp. Shared FC2 can run in FC1 and consumes its readiness counter.
-        cutlass::arch::warpgroup_reg_dealloc<kNumNonMathRegisters>();
         task_info_t task_info;
         while (scheduler.get_next_task(task_info)) {
             const auto tensor_map_a_ptr = kSecond ? &tensor_map_l2_acts :
@@ -500,18 +564,17 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
                     smem.smem_a[slot], k * BLOCK_K, block_idx * BLOCK_M);
                 tma::copy<SF_BLOCK_M, 1, 0>(tensor_map_sfa_ptr, &smem.full_barriers[stage_idx],
                     smem.smem_sfa[slot], block_idx * SF_BLOCK_M, k);
-                return sizeof(SharedStorage::smem_a[0]) + sizeof(SharedStorage::smem_sfa[0]);
+                const auto bytes_b = kSingleProducer ? load_weights(task_info, k, slot) : 0u;
+                return sizeof(SharedStorage::smem_a[0]) + sizeof(SharedStorage::smem_sfa[0]) + bytes_b;
             });
         }
-    } else if (warp_idx == kNumDispatchWarps + 1) {
-        cutlass::arch::warpgroup_reg_dealloc<kNumNonMathRegisters>();
+    };
+    const auto load_weights_only = [&]() {
         task_info_t task;
         while (scheduler.get_next_task(task))
             produce(task.shape_k / BLOCK_K, [&](uint32_t k, uint32_t slot) { return load_weights(task, k, slot); });
-    } else if (warp_idx == kNumDispatchWarps + 2) {
-        cutlass::arch::warpgroup_reg_dealloc<kNumNonMathRegisters>();
-    } else if (warp_idx == kNumDispatchWarps + 3) {
-        cutlass::arch::warpgroup_reg_dealloc<kNumNonMathRegisters>();
+    };
+    const auto schedule = [&]() {
         if (is_leader_cta) {
             // Shared L1 overlaps dispatch. Shared L2 finishes in FC1.
             const auto sched_lane_idx = ptx::get_lane_idx();
@@ -534,6 +597,27 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
             scheduler.task_info_empty_barriers[scheduler.sched_stage_idx].wait(scheduler.get_sched_phase() ^ 1);
             scheduler.publish_task(task_info_t{}, sched_lane_idx);
         }
+    };
+
+    // All four warps must execute the same setmaxnreg before taking different roles.
+    if (warp_idx < 4) {
+        cutlass::arch::warpgroup_reg_dealloc<kNumDispatchRegisters>();
+        if constexpr (kSecond)
+            send_outputs();
+        else if (warp_idx < kNumDispatchWarps)
+            dispatch();
+        else if (warp_idx == kNumDispatchWarps)
+            load_activations();
+        else
+            schedule();
+    } else if (!kSingleProducer && warp_idx < 8) {
+        cutlass::arch::warpgroup_reg_dealloc<kNumNonMathRegisters>();
+        if (warp_idx == 4)
+            load_activations();
+        else if (warp_idx == 5)
+            load_weights_only();
+        else if (warp_idx == 7)
+            schedule();
     } else {
         cutlass::arch::warpgroup_reg_alloc<kNumMathRegisters>();
         const auto math_thread_idx = thread_idx - (kNumDispatchThreads + kNumNonMathThreads);
@@ -579,13 +663,8 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
                 finish_l1_store(true);
                 sync_epilogue();
             }
-            float final_accum[WGMMA::kNumAccum] = {};
-            uint32_t next_full_ready = 1;
+            float final_accum[kFinalRegs] = {};
             const auto mainloop = [&]() {
-                float accum[WGMMA::kNumAccum];
-                const uint32_t sfb_task_addr = pin(static_cast<uint32_t>(__cvta_generic_to_shared(smem.smem_sfb[0])) +
-                    ((task_info.n_cluster_idx * 2 + cta_rank_in_cluster) & (is_linear1 ? 2u : 3u)) * static_cast<uint32_t>(sizeof(uint32_t)));
-                const uint32_t sfb_up_offset = pin(is_linear1 ? static_cast<uint32_t>(sizeof(uint32_t)) : 0u);
                 // A warpgroup without valid tokens only keeps the pipeline going, its accumulators stay zero
                 if (math_wg_idx * WGMMA::M >= task_info.valid_m) {
                     for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
@@ -595,56 +674,63 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
                     }
                     return;
                 }
+                // A four-word box holds two pairs of FC1 gate/up scales or four
+                // consecutive FC2 scales. N256 consumes two words in both phases.
+                const uint32_t n_block_idx = task_info.n_cluster_idx * 2 + cta_rank_in_cluster;
+                const uint32_t sf_word = kWide ? (n_block_idx & 1u) * 2u : n_block_idx & (is_linear1 ? 2u : 3u);
+                const uint32_t sfb_task_addr = pin(static_cast<uint32_t>(__cvta_generic_to_shared(smem.smem_sfb[0])) +
+                                                   sf_word * sizeof(uint32_t));
+                uint32_t next_full_ready = 1;
+                constexpr uint32_t kUnroll = kWide ? 4 : 1;
+                #pragma unroll kUnroll
                 for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-                    if (not next_full_ready)
+                    if (kWide || !next_full_ready)
                         smem.full_barriers[stage_idx].wait(phase);
-
-                    // Share stage synchronization, but scale/promote every K128 independently.
                     #pragma unroll
                     for (uint32_t chunk = 0; chunk < kNumKBlocksPerStage; ++chunk) {
-                        if constexpr (kHasPartialKStage) {
+                        if constexpr (kHasPartialKStage)
                             if (k_block_idx + chunk >= num_k_blocks) break;
-                        }
-                        const uint32_t slot_idx = stage_idx * kNumKBlocksPerStage + chunk;
-                        const uint32_t sfb_stage_addr = sfb_task_addr + slot_idx * static_cast<uint32_t>(sizeof(SharedStorage::smem_sfb[0]));
-                        const float weight_scales[2] = {__uint_as_float(ptx::ld_shared_u32(sfb_stage_addr)), __uint_as_float(ptx::ld_shared_u32(sfb_stage_addr + sfb_up_offset))};
-                        const uint32_t token_base_lo = token_desc_lo + slot_idx * (sizeof(SharedStorage::smem_a[0]) / 16);
-                        const uint32_t weight_base_lo = weight_desc_lo + slot_idx * (sizeof(SharedStorage::smem_b[0]) / 16);
+                        const uint32_t slot = stage_idx * kNumKBlocksPerStage + chunk;
+                        const uint32_t sfa = sfa_smem_addr + slot * sizeof(SharedStorage::smem_sfa[0]);
+                        const uint32_t sfb = sfb_task_addr + slot * sizeof(SharedStorage::smem_sfb[0]);
+                        const float a0 = __uint_as_float(ptx::ld_shared_u32(sfa));
+                        const float a1 = __uint_as_float(ptx::ld_shared_u32(sfa + 32u * sizeof(uint32_t)));
+                        const float b0 = __uint_as_float(ptx::ld_shared_u32(sfb));
+                        const float b1 = kWide || is_linear1 ? __uint_as_float(ptx::ld_shared_u32(sfb + sizeof(uint32_t))) : b0;
                         #pragma unroll
-                        for (uint32_t i = 0; i < WGMMA::kNumAccum; ++i)
-                            ptx::warpgroup_fence_operand(accum[i]);
-                        ptx::warpgroup_arrive();
-                        #pragma unroll
-                        for (uint32_t k = 0; k < kNumWGMMAsPerTile; ++k) {
-                            token_desc.reg32_[0] = token_base_lo + k * WGMMA::K / 16;
-                            weight_desc.reg32_[0] = weight_base_lo + k * WGMMA::K / 16;
-                            WGMMA::wgmma(token_desc, weight_desc, accum, k > 0);
-                        }
-                        ptx::warpgroup_commit_batch();
-                        const uint32_t sfa_stage_addr = sfa_smem_addr + slot_idx * static_cast<uint32_t>(sizeof(SharedStorage::smem_sfa[0]));
-                        const float token_scales[2] = {__uint_as_float(ptx::ld_shared_u32(sfa_stage_addr)),
-                                                       __uint_as_float(ptx::ld_shared_u32(sfa_stage_addr + 32 * static_cast<uint32_t>(sizeof(uint32_t))))};
-                        const float scales[2][2] = {{weight_scales[0] * token_scales[0], weight_scales[1] * token_scales[0]},
-                                                    {weight_scales[0] * token_scales[1], weight_scales[1] * token_scales[1]}};
-                        if (chunk + 1 == kNumKBlocksPerStage || (kHasPartialKStage && k_block_idx + chunk + 1 == num_k_blocks)) {
-                            const uint32_t next_stage_idx = (stage_idx + 1) % kNumStages;
-                            next_full_ready = smem.full_barriers[next_stage_idx].test_wait(phase ^ (next_stage_idx == 0));
-                        }
-                        #pragma unroll
-                        for (uint32_t i = 0; i < WGMMA::kNumAccum; ++i)
-                            ptx::warpgroup_fence_operand(accum[i]);
-                        ptx::warpgroup_wait<0>();
-
-                        // Accumulator `i * 4 + j` is channel `8 * i + 2 * quad_idx + j % 2` of token `j / 2`, and the 8-row gate/up interleave
-                        // makes odd `i` the up channels
-                        #pragma unroll
-                        for (uint32_t i = 0; i < WGMMA::kNumAccum / 4; ++i) {
+                        for (uint32_t n = 0; n < kNumFragments; ++n) {
+                            float partial[WGMMA::kNumAccum];
                             #pragma unroll
-                            for (uint32_t j = 0; j < 4; ++j)
-                                final_accum[i * 4 + j] = __fmaf_rn(accum[i * 4 + j], scales[j / 2][i % 2], final_accum[i * 4 + j]);
+                            for (uint32_t i = 0; i < WGMMA::kNumAccum; ++i)
+                                ptx::warpgroup_fence_operand(partial[i]);
+                            ptx::warpgroup_arrive();
+                            #pragma unroll
+                            for (uint32_t k = 0; k < kNumWGMMAsPerTile; ++k) {
+                                token_desc.reg32_[0] = token_desc_lo + (slot * BLOCK_M * BLOCK_K + k * WGMMA::K) / 16;
+                                weight_desc.reg32_[0] = weight_desc_lo + ((slot * BLOCK_N + n * WGMMA::N) * BLOCK_K + k * WGMMA::K) / 16;
+                                WGMMA::wgmma(token_desc, weight_desc, partial, k > 0);
+                            }
+                            ptx::warpgroup_commit_batch();
+                            if constexpr (!kWide) {
+                                if (chunk + 1 == kNumKBlocksPerStage || (kHasPartialKStage && k_block_idx + chunk + 1 == num_k_blocks)) {
+                                    const auto next = (stage_idx + 1) % kNumStages;
+                                    next_full_ready = smem.full_barriers[next].test_wait(phase ^ (next == 0));
+                                }
+                            }
+                            #pragma unroll
+                            for (uint32_t i = 0; i < WGMMA::kNumAccum; ++i)
+                                ptx::warpgroup_fence_operand(partial[i]);
+                            ptx::warpgroup_wait<0>();
+                            #pragma unroll
+                            for (uint32_t i = 0; i < WGMMA::kNumAccum; ++i) {
+                                // FC1 alternates gate/up every eight columns. FC2 uses one scale per N128.
+                                const float sa = (i & 2) ? a1 : a0;
+                                const float sb = (is_linear1 ? ((i >> 2) & 1) : n) ? b1 : b0;
+                                auto& d = final_accum[n * WGMMA::kNumAccum + i];
+                                d = __fmaf_rn(partial[i], sa * sb, d);
+                            }
                         }
                     }
-
                     ordered_ptx::fence_view_async_shared();
                     __syncwarp();
                     if (lane_idx == 0) smem.empty_barriers[stage_idx].arrive();
@@ -701,11 +787,7 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
                     const float r = math::fast_rcp(sf);
                     return __fmaf_rn(__fmaf_rn(-sf, r, 1.0f), r, r);
                 };
-                const auto amax_slot_idx = num_linear1_tasks % kNumAmaxSlots;
-                const auto amax_slot_phase = (num_linear1_tasks / kNumAmaxSlots) & 1;
-                auto& peer_amax_full_barrier = smem.peer_amax_full_barriers[amax_slot_idx];
-                const auto peer_cta_idx = cta_rank_in_cluster ^ 1;
-                constexpr uint32_t kNumThreadChannelPairs = WGMMA::kNumAccum / 8;
+                constexpr uint32_t kNumThreadChannelPairs = kFinalRegs / 8;
                 float2 activations[2][kNumThreadChannelPairs];
                 float amax[2];
                 #pragma unroll
@@ -723,38 +805,48 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
                     amax[r] = math::warp_reduce<4, false>(amax[r], math::ReduceMax<float>());
                 }
 
-                // Every warp sends the amax of its 16 tokens to the peer CTA, whose barrier takes all of them
-                ptx::fence_acq_rel_cluster();
-                if (math_thread_idx == 0)
-                    peer_amax_full_barrier.arrive_and_expect_tx(BLOCK_M * sizeof(float), peer_cta_idx);
-                if (quad_idx < 2) {
-                    ptx::st_async_cluster_u32(smem.peer_amax[amax_slot_idx] + token_idx + quad_idx * 8,
-                                              __float_as_uint(quad_idx == 0 ? amax[0] : amax[1]), peer_cta_idx, peer_amax_full_barrier);
+                // N256 covers a full 128-channel scale group after SwiGLU.
+                // N128 needs the maximum of the two neighboring 64-channel halves.
+                const auto amax_slot_idx = num_linear1_tasks % kNumAmaxSlots;
+                if constexpr (!kWide) {
+                    const auto amax_slot_phase = (num_linear1_tasks / kNumAmaxSlots) & 1;
+                    auto& peer_amax_full_barrier = smem.peer_amax_full_barriers[amax_slot_idx];
+                    const auto peer_cta_idx = cta_rank_in_cluster ^ 1;
+                    ptx::fence_acq_rel_cluster();
+                    if (math_thread_idx == 0)
+                        peer_amax_full_barrier.arrive_and_expect_tx(BLOCK_M * sizeof(float), peer_cta_idx);
+                    if (quad_idx < 2) {
+                        ptx::st_async_cluster_u32(smem.peer_amax[amax_slot_idx] + token_idx + quad_idx * 8,
+                                                  __float_as_uint(quad_idx == 0 ? amax[0] : amax[1]), peer_cta_idx, peer_amax_full_barrier);
+                    }
+                    peer_amax_full_barrier.wait(amax_slot_phase);
+                    ++num_linear1_tasks;
                 }
-                peer_amax_full_barrier.wait(amax_slot_phase);
-                ++num_linear1_tasks;
                 finish_l1_store(false);
                 sync_epilogue();
 
                 float sf[2];
-                const auto peer_amax = smem.peer_amax[amax_slot_idx];
                 #pragma unroll
                 for (uint32_t r = 0; r < 2; ++r) {
-                    sf[r] = get_sf(fmaxf(amax[r], ptx::ld_shared(peer_amax + token_idx + r * 8)));
+                    if constexpr (!kWide)
+                        amax[r] = fmaxf(amax[r], ptx::ld_shared(smem.peer_amax[amax_slot_idx] + token_idx + r * 8));
+                    sf[r] = get_sf(amax[r]);
                     const float sf_inv = get_sf_inv(sf[r]);
 
-                    // 64B swizzling: 16-byte chunk `c` of token row `t` is at `c ^ ((t / 2) % 4)`, with `(t / 2) % 4 = lane_idx / 8` here
+                    // Swizzle a 16-byte vector by the row for 128B, or the row pair for 64B.
+                    const auto swizzle = kWide ? token_idx & 7u : lane_idx / 8;
                     const auto smem_row = reinterpret_cast<uint8_t*>(smem.smem_d.l1) + (token_idx + r * 8) * L1_OUT_BLOCK_N + quad_idx * 2;
                     #pragma unroll
                     for (uint32_t i = 0; i < kNumThreadChannelPairs; ++i) {
                         const auto fp8x2 = __nv_fp8x2_e4m3(make_float2(activations[r][i].x * sf_inv, activations[r][i].y * sf_inv));
-                        *reinterpret_cast<uint16_t*>(smem_row + ((i / 2) ^ (lane_idx / 8)) * kNumBankGroupBytes + (i % 2) * 8) = fp8x2.__x;
+                        *reinterpret_cast<uint16_t*>(smem_row + ((i / 2) ^ swizzle) * kNumBankGroupBytes + (i % 2) * 8) = fp8x2.__x;
                     }
                 }
-                if (is_leader_cta and quad_idx < 2) {
+                if ((kWide || is_leader_cta) && quad_idx < 2) {
+                    const auto sf_block = kWide ? n_block_idx : task_info.n_cluster_idx;
                     const auto sf_ptr = is_shared ?
-                        buffer.shared_l2_sf_buffer.get_base_ptr<uint32_t>() + task_info.n_cluster_idx * kNumSharedSFTokens :
-                        reinterpret_cast<uint32_t*>(split_sf) + task_info.n_cluster_idx * kSplitRows;
+                        buffer.shared_l2_sf_buffer.get_base_ptr<uint32_t>() + sf_block * kNumSharedSFTokens :
+                        reinterpret_cast<uint32_t*>(split_sf) + sf_block * kSplitRows;
                     sf_ptr[pool_block_idx * SF_BLOCK_M + transform_sf_token_idx(token_idx + quad_idx * 8)] = __float_as_uint(quad_idx == 0 ? sf[0] : sf[1]);
                 }
                 ordered_ptx::fence_view_async_shared();
@@ -789,20 +881,24 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
                     __syncwarp();
                     continue;
                 }
+                // The sender always consumes one N128 fragment per two passes.
                 #pragma unroll
-                for (uint32_t r = 0; r < 2; ++r) {
-                    smem.send_empty[ch].wait(send_phase ^ 1);
-                    const auto warp_smem_d = reinterpret_cast<uint8_t*>(smem.smem_d.send[ch]) +
-                                             (math_warp_idx & 1) * 2048;
+                for (uint32_t n = 0; n < kNumFragments; ++n) {
                     #pragma unroll
-                    for (uint32_t c = 0; c < 2; ++c)
-                        stage_bf16(warp_smem_d + c * 1024, r, c);
-                    if ((math_warp_idx & 1) == 0 && lane_idx == 0)
-                        smem.send_meta[ch] = {m_idx + ch * 32 + r * 8, valid_m - ch * 32, n_block_idx, 0};
-                    __syncwarp();
-                    smem.send_full[ch].arrive();
-                    send_phase ^= 1;
-                    __syncwarp();
+                    for (uint32_t r = 0; r < 2; ++r) {
+                        smem.send_empty[ch].wait(send_phase ^ 1);
+                        const auto warp_smem_d = reinterpret_cast<uint8_t*>(smem.smem_d.send[ch]) +
+                                                 (math_warp_idx & 1) * 2048;
+                        #pragma unroll
+                        for (uint32_t c = 0; c < 2; ++c)
+                            stage_bf16(warp_smem_d + c * 1024, r, 2 * n + c);
+                        if ((math_warp_idx & 1) == 0 && lane_idx == 0)
+                            smem.send_meta[ch] = {m_idx + ch * 32 + r * 8, valid_m - ch * 32, n_block_idx * kNumFragments + n, 0};
+                        __syncwarp();
+                        smem.send_full[ch].arrive();
+                        send_phase ^= 1;
+                        __syncwarp();
+                    }
                 }
                 __syncwarp();
                 continue;
@@ -856,7 +952,7 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
             smem.send_full[ch].arrive();
             smem.send_drained.wait(0);
             sync_epilogue();
-            // Reuse shared memory from the start up to `peer_amax`
+            // Reuse shared memory up to the task table
             constexpr uint32_t kNumHiddenBytes = kHidden * sizeof(nv_bfloat16);
             constexpr uint32_t kNumElemsPerUint4 = sizeof(uint4) / sizeof(nv_bfloat162);
             constexpr uint32_t kNumChunkSlots = 3;
@@ -897,8 +993,8 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_fp8_fp4_mega_moe_two_stage_im
                 const uint32_t total_mask = __ballot_sync(0xffffffff, stored_topk_slot_idx >= 0);
 
                 const bool is_routed = lane_idx < kNumTopk and stored_topk_slot_idx >= 0;
-                const auto peer_ready_ptr = workspace.get_combine_ready_grid_idx_ptr(
-                    is_routed ? static_cast<uint32_t>(stored_topk_slot_idx) / kNumExpertsPerRank : 0);
+                const auto expert_idx = is_routed ? static_cast<uint32_t>(stored_topk_slot_idx) : 0u;
+                const auto peer_ready_ptr = workspace.get_combine_ready_grid_idx_ptr(expert_idx / kNumExpertsPerRank);
                 comm::wait_until([&]() { return __all_sync(0xffffffff, not is_routed or ptx::ld_acq_sys(peer_ready_ptr) == grid_idx); },
                                  [&]() { printf("DeepGEMM combine peers timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token_idx); });
                 ptx::fence_proxy_async_global();

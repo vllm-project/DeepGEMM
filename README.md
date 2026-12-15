@@ -183,6 +183,12 @@ pool for all routed FP8 intermediates and FP32 scales, including per-expert padd
 the pool once, even when smaller tiles use the original single kernel. The flag defaults to `False`.
 Use the same `num_tokens_for_block_m` on all ranks when their token counts differ.
 
+Without a shared expert, both stages use 128×256×128 tiles when `hidden` is divisible by 512,
+`intermediate_hidden` is divisible by 256, and there are at most 64 ranks.
+One FC1 tile then produces a full 128-channel scale group after SwiGLU. For `hidden=4096`,
+each dispatch warp pulls a full row and can publish up to eight rows together when the ring has room.
+Other supported two-stage configurations use 128×128 tiles.
+
 For the full example with multi-process setup and benchmarking, please refer to `tests/test_mega_moe_inference.py` (the `_inference` names); `tests/test_mega_moe_ext.py` checks the legacy names against a PyTorch reference.
 
 For native NVFP4 routed experts with fused MXFP8 or BF16 shared experts, use

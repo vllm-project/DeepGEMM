@@ -531,13 +531,16 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     for i in range(num_correctness_tests):
         create_inputs()
         if args.split_stages:
-            # Check that M128 actually uses the pool and smaller tiles leave it untouched.
-            first_scale = buffer.split_stage_workspace[1][0, 0]
-            first_scale.fill_(float('nan'))
+            # Every N256 CTA writes its own scale. Check all scale groups of the first routed row.
+            first_row_sf = buffer.split_stage_workspace[1][0]
+            first_row_sf.fill_(float('nan'))
         fused_y, fused_stats = (t.clone() for t in run_fused())
         if args.split_stages:
             received = (fused_stats != initial_cumulative_local_expert_recv_stats_fused).any().item()
-            assert torch.isfinite(first_scale).item() == (block_m == 128 and received)
+            if block_m == 128 and received:
+                assert torch.isfinite(first_row_sf).all().item(), 'Missing routed FC1 scale'
+            else:
+                assert torch.isnan(first_row_sf).all().item(), 'Unexpected write to the split workspace'
             single_y, single_stats = run_fused(sym_buffer=single_buffer)
             assert torch.equal(fused_y, single_y), 'Two-stage output differs from the single kernel'
             assert torch.equal(fused_stats, single_stats), 'Two-stage receive counts differ from the single kernel'
@@ -566,6 +569,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         for routes in inputs:
             topk_idx.copy_(routes)
             eager.append(run_fused()[0].clone())
+            if args.split_stages:
+                single_y, _ = run_fused(sym_buffer=single_buffer)
+                assert torch.equal(eager[-1], single_y), 'Two-stage output differs after changing routes'
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             actual, _ = run_fused()
