@@ -70,7 +70,8 @@ class SymmBuffer(MegaMoEInferenceSymmetricBuffer):
                 activation: str = 'swiglu',
                 base: Optional[SymmetricBuffer] = None,
                 shared_dtype: Optional[torch.dtype] = None,
-                with_post_expert_norm: bool = False):
+                with_post_expert_norm: bool = False,
+                shared_hidden_size: int = 0):
         if mma_type == 'fp4xfp4':
             assert shared_dtype is None and not with_post_expert_norm
             return FP4SymmBuffer(group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
@@ -86,7 +87,8 @@ class SymmBuffer(MegaMoEInferenceSymmetricBuffer):
                  activation: str = 'swiglu',
                  base: Optional[SymmetricBuffer] = None,
                  shared_dtype: Optional[torch.dtype] = None,
-                 with_post_expert_norm: bool = False) -> None:
+                 with_post_expert_norm: bool = False,
+                 shared_hidden_size: int = 0) -> None:
         # Align token count
         num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe())
 
@@ -111,8 +113,11 @@ class SymmBuffer(MegaMoEInferenceSymmetricBuffer):
         self.is_sm90_layout = _is_sm90()
         self.shared_dtype = shared_dtype or torch.float8_e4m3fn
         self.with_post_expert_norm = with_post_expert_norm
+        # A latent-MoE (cross-width) shared expert reads its own input width
+        self.shared_hidden_size = shared_hidden_size
+        assert shared_hidden_size >= 0 and (shared_hidden_size == 0 or shared_hidden_size % 256 == 0)
         shared_bf16 = self.shared_dtype == torch.bfloat16
-        self.is_fp8_fp4_ext = activation == 'relu2' or shared_bf16 or with_post_expert_norm
+        self.is_fp8_fp4_ext = activation == 'relu2' or shared_bf16 or with_post_expert_norm or shared_hidden_size > 0
 
         # Allocate or reuse a symmetric buffer
         layout_args = (group.size(), num_experts, num_max_tokens_per_rank, num_topk,
@@ -120,7 +125,7 @@ class SymmBuffer(MegaMoEInferenceSymmetricBuffer):
         if self.is_fp8_fp4_ext:
             assert not self.is_sm90_layout, 'The FP8/FP4 Mega MoE extension requires SM100'
             num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_fp8_fp4_mega_moe_ext(
-                *layout_args, shared_bf16, with_post_expert_norm)
+                *layout_args, shared_bf16, with_post_expert_norm, shared_hidden_size)
         else:
             num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(*layout_args)
         SymmetricBuffer.__init__(self, group, num_bytes, base=base)
@@ -145,7 +150,8 @@ def get_symm_buffer_for_mega_moe(
     activation: str = 'swiglu',
     base: Optional[SymmetricBuffer] = None,
     shared_dtype: Optional[torch.dtype] = None,
-    with_post_expert_norm: bool = False
+    with_post_expert_norm: bool = False,
+    shared_hidden_size: int = 0
 ) -> Union[SymmBuffer, FP4SymmBuffer]:
     # Check the legacy dispatch flag against the explicit MMA type.
     if use_fp8_dispatch is not None:
@@ -161,7 +167,7 @@ def get_symm_buffer_for_mega_moe(
         hidden, intermediate_hidden,
         num_shared_experts,
         mma_type=mma_type, activation=activation, base=base, shared_dtype=shared_dtype,
-        with_post_expert_norm=with_post_expert_norm
+        with_post_expert_norm=with_post_expert_norm, shared_hidden_size=shared_hidden_size
     )
 
 
@@ -226,7 +232,9 @@ def fp8_fp4_mega_moe(
     post_expert_norm_scales: Optional[torch.Tensor] = None,
     post_expert_norm_eps: float = 0.0,
     x_bf16: Optional[torch.Tensor] = None,
-    weight_layout: str = "native"
+    weight_layout: str = "native",
+    shared_hidden_size: Optional[int] = None,
+    shared_y: Optional[torch.Tensor] = None
 ) -> None:
     """Launch the default kernel, or the SM100 extension for ReLU² and per-expert output RMSNorm.
 
@@ -242,6 +250,18 @@ def fp8_fp4_mega_moe(
     expert's input SF with ``get_block_m_for_mega_moe`` of that value.
     """
     validate_weight_layout(weight_layout)
+    # Latent-MoE (cross-width) shared experts: the buffer sizes their activations at
+    # `shared_hidden_size`, and the kernel writes their output beside `y` into `shared_y`
+    cross_width = shared_hidden_size is not None
+    if cross_width:
+        assert shared_y is not None and not isinstance(shared_l1_weights, torch.Tensor), \
+            'Cross-width shared experts are FP8 and write their output to `shared_y`'
+        assert shared_hidden_size == getattr(sym_buffer, 'shared_hidden_size', 0), \
+            'The launch and buffer must use the same shared_hidden_size'
+        assert activation != 'relu2' and post_expert_norm_scales is None, \
+            'Cross-width shared experts take no post-expert norm'
+    else:
+        assert shared_y is None
     if getattr(sym_buffer, 'is_fp8_fp4_ext', False):
         assert activation == sym_buffer.activation, 'The launch and buffer must use the same activation'
         assert post_expert_norm_scales is None or sym_buffer.with_post_expert_norm, \
@@ -254,11 +274,14 @@ def fp8_fp4_mega_moe(
         assert shared_l1_weights is None or bf16 == (sym_buffer.shared_dtype == torch.bfloat16), \
             f'Shared weights must match the buffer dtype {sym_buffer.shared_dtype}'
         return _C.fp8_fp4_mega_moe_ext(
-            y, l1_weights, l2_weights, shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats,
+            y, l1_weights, l2_weights, shared_l1_weights, shared_l2_weights,
+            cumulative_local_expert_recv_stats,
             sym_buffer.buffer, sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(), sym_buffer.num_max_tokens_per_rank,
             sym_buffer.num_experts, sym_buffer.num_topk, recipe or (1, 1, 32), activation, activation_clamp,
             fast_math, activation_alpha, activation_beta, rms_weights, rms_eps, post_expert_norm_scales,
-            post_expert_norm_eps, x_bf16, weight_layout, num_tokens_for_block_m)
+            post_expert_norm_eps, x_bf16, weight_layout, num_tokens_for_block_m,
+            shared_hidden_size=shared_hidden_size or 0, shared_y=shared_y)
+    assert not cross_width, 'Cross-width shared experts need the SM100 extension buffer'
     assert post_expert_norm_scales is None and x_bf16 is None, 'Use an FP8/FP4 Mega MoE extension buffer'
     assert weight_layout == 'native', 'TRT-LLM weights need an FP8/FP4 Mega MoE extension buffer'
     _validate_activation(activation)

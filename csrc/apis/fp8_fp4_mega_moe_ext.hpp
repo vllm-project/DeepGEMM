@@ -12,7 +12,7 @@ static SymmBufferLayoutInfo build_fp8_fp4_ext_layout(
     const int num_ranks, const int num_experts, const int num_max_tokens_per_rank,
     const int num_topk, const int hidden, const int intermediate_hidden, const std::string& mma_type,
     const std::string& activation, const int num_shared_experts, const bool shared_bf16,
-    const bool with_post_expert_norm) {
+    const bool with_post_expert_norm, const int shared_hidden_size = 0) {
     DG_HOST_ASSERT(jit->device.get_arch_major() == 10);
     DG_HOST_ASSERT(mma_type == "fp8xfp8" or mma_type == "fp8xfp4");
     const bool gated = activation != "relu2";
@@ -58,13 +58,14 @@ static SymmBufferLayoutInfo build_fp8_fp4_ext_layout(
     const auto buffer = layout::inference::ext::MegaMoEExtBuffer(
         nullptr, hidden, intermediate_hidden, num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
         num_ring_tokens, num_sf_ring_tokens, true, num_shared_experts, with_post_expert_norm, shared_bf16,
-        num_shared_experts > 0);
+        num_shared_experts > 0, checked_int(shared_hidden_size));
     SymmBufferLayoutInfo info;
     info.num_bytes = buffer.get_num_bytes();
     info.input_token_base = reinterpret_cast<int64_t>(buffer.input_token_buffer.base);
     info.input_sf_base = reinterpret_cast<int64_t>(buffer.input_sf_buffer.base);
     info.input_topk_idx_base = reinterpret_cast<int64_t>(buffer.input_topk_idx_buffer.base);
     info.input_topk_weights_base = reinterpret_cast<int64_t>(buffer.input_topk_weights_buffer.base);
+    info.shared_l1_token_base = reinterpret_cast<int64_t>(buffer.shared_l1_token_buffer.base);
     info.shared_l1_sf_base = reinterpret_cast<int64_t>(buffer.shared_l1_sf_buffer.base);
     info.shared_l2_token_base = reinterpret_cast<int64_t>(buffer.shared_l2_token_buffer.base);
     info.shared_l2_sf_base = reinterpret_cast<int64_t>(buffer.shared_l2_sf_buffer.base);
@@ -81,6 +82,7 @@ static SymmBufferLayoutInfo build_fp8_fp4_ext_layout(
     info.shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
     info.num_ring_tokens = num_ring_tokens;
     info.num_sf_ring_tokens = num_sf_ring_tokens;
+    info.shared_hidden_size = shared_hidden_size;
     return info;
 }
 
@@ -106,6 +108,10 @@ static void fp8_fp4_mega_moe_ext(
     const std::optional<std::tuple<torch::stable::Tensor, torch::stable::Tensor>>& shared_l2_weights_tuple_opt,
     // BF16 shared experts (ReLU^2, SM100): plain BF16 shared weights (undefined SF) and the BF16 input tokens
     const std::optional<torch::stable::Tensor>& x_bf16_opt,
+    // Latent-MoE (cross-width) shared experts: the shared expert's own input width and its
+    // unreduced BF16 output, written beside the routed `y`
+    const int64_t& shared_hidden_size,
+    const std::optional<torch::stable::Tensor>& shared_y_opt,
     const std::optional<torch::stable::Tensor>& cumulative_local_expert_recv_stats,
     const torch::stable::Tensor& sym_buffer,
     const std::vector<int64_t>& sym_buffer_ptrs, const int& rank_idx,
@@ -224,8 +230,13 @@ static void fp8_fp4_mega_moe_ext(
         DG_HOST_ASSERT(shared_intermediate_hidden % intermediate_hidden == 0);
         DG_HOST_ASSERT(shared_intermediate_hidden <= std::numeric_limits<int>::max() / l1_n_factor);
         DG_HOST_ASSERT(shared_l1_n == shared_intermediate_hidden * l1_n_factor);
-        DG_HOST_ASSERT(shared_l1_k == hidden);
-        DG_HOST_ASSERT(shared_l2_n == hidden);
+        // A latent-MoE (cross-width) shared expert reads its own input width
+        const int shared_hidden = static_cast<int>(shared_hidden_size);
+        DG_HOST_ASSERT(shared_hidden >= 0 and shared_hidden % 256 == 0);
+        DG_HOST_ASSERT((shared_hidden > 0) == shared_y_opt.has_value());
+        DG_HOST_ASSERT(shared_hidden == 0 or not shared_bf16);
+        DG_HOST_ASSERT(shared_l1_k == (shared_hidden > 0 ? shared_hidden : hidden));
+        DG_HOST_ASSERT(shared_l2_n == (shared_hidden > 0 ? shared_hidden : hidden));
         shared_bf16 = shared_l1_weights.scalar_type() == torch::headeronly::ScalarType::BFloat16;
         if (shared_bf16) {
             DG_HOST_ASSERT(not is_gated);
@@ -242,13 +253,23 @@ static void fp8_fp4_mega_moe_ext(
         } else {
             DG_HOST_ASSERT(shared_l1_weights.scalar_type() == torch::headeronly::ScalarType::Float8_e4m3fn);
             DG_HOST_ASSERT(shared_l2_weights.scalar_type() == torch::headeronly::ScalarType::Float8_e4m3fn);
-            check_sf_layout(shared_l1_weights_sf, shared_l1_n, hidden, kGranMN, gran_k,
-                            std::nullopt, true, false, sf_dtype);
-            check_sf_layout(shared_l2_weights_sf, hidden, shared_intermediate_hidden, kGranMN, gran_k,
-                            std::nullopt, true, false, sf_dtype);
+            check_sf_layout(shared_l1_weights_sf, shared_l1_n, shared_hidden > 0 ? shared_hidden : hidden,
+                            kGranMN, gran_k, std::nullopt, true, false, sf_dtype);
+            check_sf_layout(shared_l2_weights_sf, shared_hidden > 0 ? shared_hidden : hidden,
+                            shared_intermediate_hidden, kGranMN, gran_k, std::nullopt, true, false, sf_dtype);
         }
     }
     DG_HOST_ASSERT(shared_bf16 or not x_bf16_opt.has_value());
+    torch::stable::Tensor shared_y;
+    if (shared_y_opt.has_value()) {
+        // The cross-width shared expert's unreduced per-rank output, beside `y`
+        shared_y = shared_y_opt.value();
+        DG_HOST_ASSERT(shared_y.scalar_type() == torch::headeronly::ScalarType::BFloat16);
+        DG_HOST_ASSERT(shared_y.dim() == 2 and shared_y.is_contiguous());
+        DG_HOST_ASSERT(shared_y.size(0) == num_tokens and shared_y.size(1) == shared_hidden_size);
+        DG_HOST_ASSERT(shared_y.is_cuda() and shared_y.get_device_index() == y.get_device_index());
+        DG_HOST_ASSERT(num_tokens == 0 or reinterpret_cast<uintptr_t>(shared_y.data_ptr()) % 16 == 0);
+    }
 
     // Check stats counter
     if (cumulative_local_expert_recv_stats.has_value()) {
@@ -265,7 +286,8 @@ static void fp8_fp4_mega_moe_ext(
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
         weight_dtype == torch::headeronly::ScalarType::Float8_e4m3fn ? "fp8xfp8" : "fp8xfp4",
-        activation, num_shared_experts, shared_bf16, post_expert_norm_scales_opt.has_value()
+        activation, num_shared_experts, shared_bf16, post_expert_norm_scales_opt.has_value(),
+        static_cast<int>(shared_hidden_size)
     );
     const auto buffer_bytes = torch_compat::nbytes(sym_buffer);
     if (buffer_bytes < static_cast<size_t>(layout_info.num_bytes)) {
@@ -310,6 +332,7 @@ static void fp8_fp4_mega_moe_ext(
         l1_weights_sf, l2_weights_sf,
         shared_l1_weights, shared_l2_weights,
         shared_l1_weights_sf, shared_l2_weights_sf,
+        shared_y,
         locality_domain::get_balanced_sm_locality_domains(),
         cumulative_local_expert_recv_stats,
         sym_buffer_ptrs,
@@ -317,7 +340,7 @@ static void fp8_fp4_mega_moe_ext(
         num_experts_per_rank,
         num_shared_experts,
         num_tokens, block_m_num_tokens, num_topk,
-        hidden, intermediate_hidden,
+        hidden, intermediate_hidden, static_cast<int>(shared_hidden_size),
         activation, activation_clamp, activation_alpha, activation_beta,
         fast_math, rms_weights, rms_eps.value_or(0.0f),
         is_gated, post_expert_norm_scales_ptr, post_expert_norm_eps,
@@ -337,12 +360,13 @@ namespace deep_gemm::torch_registration {
 static std::tuple<int64_t, std::vector<int64_t>> get_symm_buffer_size_for_fp8_fp4_mega_moe_ext(
     int64_t num_ranks, int64_t num_experts, int64_t num_max_tokens_per_rank, int64_t num_topk,
     int64_t hidden, int64_t intermediate_hidden, const std::string& mma_type, const std::string& activation,
-    int64_t num_shared_experts, bool shared_bf16, bool with_post_expert_norm) {
+    int64_t num_shared_experts, bool shared_bf16, bool with_post_expert_norm, int64_t shared_hidden_size) {
     using mega_moe::inference::checked_int;
     const auto layout_info = mega_moe::inference::ext::build_fp8_fp4_ext_layout(
         checked_int(num_ranks), checked_int(num_experts), checked_int(num_max_tokens_per_rank),
         checked_int(num_topk), checked_int(hidden), checked_int(intermediate_hidden),
-        mma_type, activation, checked_int(num_shared_experts), shared_bf16, with_post_expert_norm);
+        mma_type, activation, checked_int(num_shared_experts), shared_bf16, with_post_expert_norm,
+        checked_int(shared_hidden_size));
     return {layout_info.num_bytes, layout_info.to_int_list()};
 }
 
@@ -377,6 +401,8 @@ static void fp8_fp4_mega_moe_ext(
     const std::optional<torch::stable::Tensor>& shared_l1_weights_tuple_opt_sf,
     const std::optional<torch::stable::Tensor>& shared_l2_weights_tuple_opt,
     const std::optional<torch::stable::Tensor>& shared_l2_weights_tuple_opt_sf,
+    int64_t shared_hidden_size,
+    const std::optional<torch::stable::Tensor>& shared_y_opt,
     const std::optional<torch::stable::Tensor>& cumulative_local_expert_recv_stats,
     const torch::stable::Tensor& sym_buffer,
     const std::vector<int64_t>& sym_buffer_ptrs,
@@ -402,6 +428,7 @@ static void fp8_fp4_mega_moe_ext(
         make_optional_shared_weights(shared_l1_weights_tuple_opt, shared_l1_weights_tuple_opt_sf),
         make_optional_shared_weights(shared_l2_weights_tuple_opt, shared_l2_weights_tuple_opt_sf),
         x_bf16_opt,
+        shared_hidden_size, shared_y_opt,
         cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs,
         mega_moe::inference::checked_int(rank_idx), mega_moe::inference::checked_int(num_max_tokens_per_rank),
         mega_moe::inference::checked_int(num_experts), mega_moe::inference::checked_int(num_topk), checked_recipe(recipe),
@@ -415,9 +442,9 @@ static void fp8_fp4_mega_moe_ext(
 } // namespace deep_gemm::torch_registration
 
 STABLE_TORCH_LIBRARY_FRAGMENT(deep_gemm, m) {
-    m.def("get_symm_buffer_size_for_fp8_fp4_mega_moe_ext(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, str mma_type, str activation, int num_shared_experts, bool shared_bf16, bool with_post_expert_norm) -> (int, int[])");
+    m.def("get_symm_buffer_size_for_fp8_fp4_mega_moe_ext(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, str mma_type, str activation, int num_shared_experts, bool shared_bf16, bool with_post_expert_norm, int shared_hidden_size=0) -> (int, int[])");
     m.def("_slice_symm_buffer_for_fp8_fp4_mega_moe_ext(Tensor(a) buffer, int[] layout_info, bool shared_bf16) -> (Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a))");
-    m.def("fp8_fp4_mega_moe_ext(Tensor(a!) y, Tensor l1_weights_tuple, Tensor l1_weights_tuple_sf, Tensor l2_weights_tuple, Tensor l2_weights_tuple_sf, Tensor? shared_l1_weights_tuple_opt, Tensor? shared_l1_weights_tuple_opt_sf, Tensor? shared_l2_weights_tuple_opt, Tensor? shared_l2_weights_tuple_opt_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, Tensor? rms_weights, float? rms_eps, Tensor? post_expert_norm_scales_opt=None, float post_expert_norm_eps=0.0, Tensor? x_bf16_opt=None, str weight_layout=\"native\", int? num_tokens_for_block_m=None) -> ()");
+    m.def("fp8_fp4_mega_moe_ext(Tensor(a!) y, Tensor l1_weights_tuple, Tensor l1_weights_tuple_sf, Tensor l2_weights_tuple, Tensor l2_weights_tuple_sf, Tensor? shared_l1_weights_tuple_opt, Tensor? shared_l1_weights_tuple_opt_sf, Tensor? shared_l2_weights_tuple_opt, Tensor? shared_l2_weights_tuple_opt_sf, int shared_hidden_size, Tensor? shared_y_opt, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, Tensor? rms_weights, float? rms_eps, Tensor? post_expert_norm_scales_opt=None, float post_expert_norm_eps=0.0, Tensor? x_bf16_opt=None, str weight_layout=\"native\", int? num_tokens_for_block_m=None) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(deep_gemm, CompositeExplicitAutograd, m) {

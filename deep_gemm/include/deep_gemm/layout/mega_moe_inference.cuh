@@ -378,7 +378,8 @@ struct MegaMoEBuffer {
                   const uint32_t& num_ring_tokens,
                   const uint32_t& num_sf_ring_tokens,
                   const bool& with_sf,
-                  const uint32_t& num_shared_experts = 0) {
+                  const uint32_t& num_shared_experts = 0,
+                  const uint32_t& shared_hidden_size = 0) {
         // Workspace
         workspace = Workspace(base, num_ranks, num_experts,
                               num_max_tokens_per_rank, num_topk, num_ring_tokens);
@@ -415,13 +416,21 @@ struct MegaMoEBuffer {
             input_topk_idx_buffer.get_end_ptr());
 
         // Shared expert buffers
-        shared_l1_token_buffer = input_token_buffer;
+        // NOTES: a latent-MoE (cross-width) shared expert reads its own input width, so
+        // its L1 tokens and SFs live in dedicated buffers instead of aliasing the routed inputs
+        const auto shared_l1_cross_width = num_shared_experts > 0 and shared_hidden_size > 0 and shared_hidden_size != hidden;
+        const auto shared_l1_width = shared_l1_cross_width ? shared_hidden_size : hidden;
+        const auto shared_l1_token_layout = layout::inference::Data(shared_l1_width * num_mma_elem_bytes);
+        const auto shared_l1_sf_layout = layout::inference::Data(with_sf ? shared_l1_width / 32 : 0, false);
+        shared_l1_token_buffer = shared_l1_cross_width ? Buffer(
+            shared_l1_token_layout, 1, num_max_tokens_per_rank,
+            input_topk_weights_buffer.get_end_ptr()) : input_token_buffer;
         shared_l1_sf_buffer = Buffer(
-            input_sf_layout, 1, num_shared_experts > 0 ? num_max_shared_sf_tokens : 0,
-            input_topk_weights_buffer.get_end_ptr());
+            shared_l1_sf_layout, 1, num_shared_experts > 0 ? num_max_shared_sf_tokens : 0,
+            shared_l1_cross_width ? shared_l1_token_buffer.get_end_ptr() : input_topk_weights_buffer.get_end_ptr());
         shared_l2_token_buffer = Buffer(
             shared_intermediate_token_layout, 1, num_shared_experts > 0 ? num_max_tokens_per_rank : 0,
-            with_sf ? shared_l1_sf_buffer.get_end_ptr() : input_topk_weights_buffer.get_end_ptr());
+            with_sf ? shared_l1_sf_buffer.get_end_ptr() : (shared_l1_cross_width ? shared_l1_token_buffer.get_end_ptr() : input_topk_weights_buffer.get_end_ptr()));
         shared_l2_sf_buffer = Buffer(
             shared_intermediate_sf_layout, 1, num_shared_experts > 0 ? num_max_shared_sf_tokens : 0,
             shared_l2_token_buffer.get_end_ptr());
