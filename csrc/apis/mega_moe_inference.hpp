@@ -47,6 +47,7 @@ static int get_block_m_for_mega_moe_inference(
 struct SymmBufferLayoutInfo {
     int64_t num_bytes = 0;
     int64_t input_token_base = 0;
+    int64_t shared_l1_token_base = 0;
     int64_t input_sf_base = 0;
     int64_t input_topk_idx_base = 0;
     int64_t input_topk_weights_base = 0;
@@ -66,43 +67,48 @@ struct SymmBufferLayoutInfo {
     int shared_intermediate_hidden = 0;
     int num_ring_tokens = 0;
     int num_sf_ring_tokens = 0;
+    // Latent-MoE (cross-width) shared experts read their own input width.
+    int shared_hidden_size = 0;
 
     std::vector<int64_t> to_int_list() const {
         return {
-            num_bytes, input_token_base, input_sf_base, input_topk_idx_base, input_topk_weights_base,
+            num_bytes, input_token_base, shared_l1_token_base, input_sf_base,
+            input_topk_idx_base, input_topk_weights_base,
             shared_l1_sf_base, shared_l2_token_base, shared_l2_sf_base,
             l1_token_base, l1_sf_base, l2_token_base, l2_sf_base,
             static_cast<int64_t>(with_sf),
             num_max_tokens_per_rank, num_topk,
             hidden, intermediate_hidden, num_shared_experts, shared_intermediate_hidden,
-            num_ring_tokens, num_sf_ring_tokens,
+            num_ring_tokens, num_sf_ring_tokens, shared_hidden_size,
         };
     }
 
     static SymmBufferLayoutInfo from_int_list(const std::vector<int64_t>& values) {
-        DG_HOST_ASSERT(static_cast<int64_t>(values.size()) == 21);
+        DG_HOST_ASSERT(static_cast<int64_t>(values.size()) == 23);
         SymmBufferLayoutInfo info;
         info.num_bytes = values[0];
         info.input_token_base = values[1];
-        info.input_sf_base = values[2];
-        info.input_topk_idx_base = values[3];
-        info.input_topk_weights_base = values[4];
-        info.shared_l1_sf_base = values[5];
-        info.shared_l2_token_base = values[6];
-        info.shared_l2_sf_base = values[7];
-        info.l1_token_base = values[8];
-        info.l1_sf_base = values[9];
-        info.l2_token_base = values[10];
-        info.l2_sf_base = values[11];
-        info.with_sf = values[12] != 0;
-        info.num_max_tokens_per_rank = checked_int(values[13]);
-        info.num_topk = checked_int(values[14]);
-        info.hidden = checked_int(values[15]);
-        info.intermediate_hidden = checked_int(values[16]);
-        info.num_shared_experts = checked_int(values[17]);
-        info.shared_intermediate_hidden = checked_int(values[18]);
-        info.num_ring_tokens = checked_int(values[19]);
-        info.num_sf_ring_tokens = checked_int(values[20]);
+        info.shared_l1_token_base = values[2];
+        info.input_sf_base = values[3];
+        info.input_topk_idx_base = values[4];
+        info.input_topk_weights_base = values[5];
+        info.shared_l1_sf_base = values[6];
+        info.shared_l2_token_base = values[7];
+        info.shared_l2_sf_base = values[8];
+        info.l1_token_base = values[9];
+        info.l1_sf_base = values[10];
+        info.l2_token_base = values[11];
+        info.l2_sf_base = values[12];
+        info.with_sf = values[13] != 0;
+        info.num_max_tokens_per_rank = checked_int(values[14]);
+        info.num_topk = checked_int(values[15]);
+        info.hidden = checked_int(values[16]);
+        info.intermediate_hidden = checked_int(values[17]);
+        info.num_shared_experts = checked_int(values[18]);
+        info.shared_intermediate_hidden = checked_int(values[19]);
+        info.num_ring_tokens = checked_int(values[20]);
+        info.num_sf_ring_tokens = checked_int(values[21]);
+        info.shared_hidden_size = checked_int(values[22]);
         return info;
     }
 };
@@ -116,7 +122,8 @@ static SymmBufferLayoutInfo build_symm_buffer_layout(
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const std::string& mma_type, const std::string& activation,
-    const int& num_shared_experts = 0) {
+    const int& num_shared_experts = 0,
+    const int& shared_hidden_size = 0) {
     DG_HOST_ASSERT(num_ranks > 0 and num_ranks <= layout::kNumMaxRanks);
     DG_HOST_ASSERT(num_experts > 0 and num_experts <= layout::inference::MegaMoESignals::kNumMaxExperts);
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
@@ -129,6 +136,7 @@ static SymmBufferLayoutInfo build_symm_buffer_layout(
     DG_HOST_ASSERT(intermediate_hidden > 0 and
                    num_shared_experts <= std::numeric_limits<int>::max() / intermediate_hidden);
     DG_HOST_ASSERT(hidden > 0 and hidden <= std::numeric_limits<int>::max() / 2);
+    DG_HOST_ASSERT(shared_hidden_size >= 0 and shared_hidden_size % 256 == 0);
 
     // Ring capacity: worst-case live pool blocks over all candidate BLOCK_M; mirrors the kernel assert.
     // TODO: we temporarily assume the SM count is consistent with the runtime value
@@ -179,7 +187,7 @@ static SymmBufferLayoutInfo build_symm_buffer_layout(
         nullptr, hidden, intermediate_hidden,
         num_ranks, num_experts, num_max_tokens_per_rank,
         num_topk, num_ring_tokens, num_sf_ring_tokens, with_sf,
-        num_shared_experts
+        num_shared_experts, shared_hidden_size
     );
 
     // Check SF buffer requirements
@@ -192,6 +200,7 @@ static SymmBufferLayoutInfo build_symm_buffer_layout(
     SymmBufferLayoutInfo layout_info;
     layout_info.num_bytes = mega_buffer.get_num_bytes();
     layout_info.input_token_base = reinterpret_cast<int64_t>(mega_buffer.input_token_buffer.base);
+    layout_info.shared_l1_token_base = reinterpret_cast<int64_t>(mega_buffer.shared_l1_token_buffer.base);
     layout_info.input_sf_base = reinterpret_cast<int64_t>(mega_buffer.input_sf_buffer.base);
     layout_info.input_topk_idx_base = reinterpret_cast<int64_t>(mega_buffer.input_topk_idx_buffer.base);
     layout_info.input_topk_weights_base = reinterpret_cast<int64_t>(mega_buffer.input_topk_weights_buffer.base);
@@ -211,6 +220,7 @@ static SymmBufferLayoutInfo build_symm_buffer_layout(
     layout_info.shared_intermediate_hidden = shared_intermediate_hidden;
     layout_info.num_ring_tokens = num_ring_tokens;
     layout_info.num_sf_ring_tokens = num_sf_ring_tokens;
+    layout_info.shared_hidden_size = shared_hidden_size;
     return layout_info;
 }
 
@@ -219,10 +229,11 @@ static std::tuple<int64_t, std::vector<int64_t>> get_symm_buffer_size_for_mega_m
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const std::string& mma_type, const std::string& activation,
-    const int& num_shared_experts = 0) {
+    const int& num_shared_experts = 0,
+    const int& shared_hidden_size = 0) {
     const auto layout_info = build_symm_buffer_layout(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-        hidden, intermediate_hidden, mma_type, activation, num_shared_experts);
+        hidden, intermediate_hidden, mma_type, activation, num_shared_experts, shared_hidden_size);
     return std::make_tuple(layout_info.num_bytes, layout_info.to_int_list());
 }
 
@@ -259,10 +270,17 @@ static SymmBufferSlice slice_symm_buffer_from_layout(
         {num_max_tokens_per_rank, layout_info.num_topk},
         buffer.device(), torch::headeronly::ScalarType::Float);
 
-    auto shared_l1_acts = x;
+    // NOTES: a cross-width shared expert stages its own (wider) activations in
+    // `shared_l1_token_buffer`, so its view does not alias `x`
+    const auto shared_hidden = static_cast<int64_t>(
+        layout_info.shared_hidden_size > 0 ? layout_info.shared_hidden_size : layout_info.hidden);
+    auto shared_l1_acts = (num_shared_experts > 0 and layout_info.shared_hidden_size > 0) ? torch_compat::from_blob(
+        math::advance_ptr(buffer.mutable_data_ptr(), layout_info.shared_l1_token_base),
+        {num_max_tokens_per_rank, shared_hidden},
+        buffer.device(), token_dtype) : x;
     auto shared_l1_acts_sf = (with_sf and num_shared_experts > 0) ? torch::stable::from_blob(
         math::advance_ptr(buffer.mutable_data_ptr(), layout_info.shared_l1_sf_base),
-        {num_max_shared_sf_tokens, hidden / 128},
+        {num_max_shared_sf_tokens, shared_hidden / 128},
         {1, num_max_shared_sf_tokens},
         buffer.device(), torch::headeronly::ScalarType::Int) : torch::stable::Tensor();
     auto shared_l2_acts = num_shared_experts > 0 ? torch_compat::from_blob(
@@ -623,12 +641,14 @@ static int64_t get_block_m_for_mega_moe_inference(
 static std::tuple<int64_t, std::vector<int64_t>> get_symm_buffer_size_for_mega_moe_inference(
     int64_t num_ranks, int64_t num_experts, int64_t num_max_tokens_per_rank,
     int64_t num_topk, int64_t hidden, int64_t intermediate_hidden,
-    const std::string& mma_type, const std::string& activation, int64_t num_shared_experts) {
+    const std::string& mma_type, const std::string& activation, int64_t num_shared_experts,
+    int64_t shared_hidden_size) {
     return mega_moe::inference::get_symm_buffer_size_for_mega_moe_inference(
         mega_moe::inference::checked_int(num_ranks), mega_moe::inference::checked_int(num_experts),
         mega_moe::inference::checked_int(num_max_tokens_per_rank), mega_moe::inference::checked_int(num_topk),
         mega_moe::inference::checked_int(hidden), mega_moe::inference::checked_int(intermediate_hidden),
-        mma_type, activation, mega_moe::inference::checked_int(num_shared_experts));
+        mma_type, activation, mega_moe::inference::checked_int(num_shared_experts),
+        mega_moe::inference::checked_int(shared_hidden_size));
 }
 
 static mega_moe::inference::SymmBufferSlice _slice_symm_buffer_for_mega_moe_inference(
@@ -703,7 +723,7 @@ static void bf16_mega_moe_inference(
 STABLE_TORCH_LIBRARY_FRAGMENT(deep_gemm, m) {
     m.def("get_token_alignment_for_mega_moe_inference() -> int");
     m.def("get_block_m_for_mega_moe_inference(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_tokens, int num_topk, str mma_type) -> int");
-    m.def("get_symm_buffer_size_for_mega_moe_inference(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, str mma_type, str activation, int num_shared_experts=0) -> (int, int[])");
+    m.def("get_symm_buffer_size_for_mega_moe_inference(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, str mma_type, str activation, int num_shared_experts=0, int shared_hidden_size=0) -> (int, int[])");
     m.def("_slice_symm_buffer_for_mega_moe_inference(Tensor(a) buffer, int[] layout_info) -> (Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a))");
     m.def("fp8_fp4_mega_moe_inference(Tensor(a!) y, Tensor l1_weights, Tensor l1_weights_sf, Tensor l2_weights, Tensor l2_weights_sf, Tensor? shared_l1_weights, Tensor? shared_l1_weights_sf, Tensor? shared_l2_weights, Tensor? shared_l2_weights_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, Tensor? rms_weights, float? rms_eps, float activation_alpha, float activation_beta, int? num_tokens_for_block_m=None) -> ()");
     m.def("bf16_mega_moe_inference(Tensor(a!) y, Tensor l1_weights, Tensor l2_weights, Tensor? shared_l1_weights_opt, Tensor? shared_l2_weights_opt, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, int? num_tokens_for_block_m=None) -> ()");

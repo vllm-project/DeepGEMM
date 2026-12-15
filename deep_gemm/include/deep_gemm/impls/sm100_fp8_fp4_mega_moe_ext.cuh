@@ -79,11 +79,16 @@ template <
     typename shared_dtype_t,
     // TRT-LLM MXFP4 ReLU^2 routed weights: both linears 32-row shuffled, block-swizzled SFs; shared ones stay native
     bool kUseTrtllmWeights,
+    // Latent-MoE (cross-width) shared experts read their own input width and write
+    // their output beside the routed `y` (kSharedHidden == kHidden = same space)
+    uint32_t kSharedHidden,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * (kGatedActivation ? 2 : 1),
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
     uint32_t L2_SHAPE_K = kIntermediateHidden,
+    uint32_t SHARED_L1_SHAPE_K = kSharedHidden,
+    uint32_t SHARED_L2_SHAPE_N = kSharedHidden,
     uint32_t SHARED_L2_SHAPE_K = L2_SHAPE_K * kNumSharedExperts,
     uint32_t kNumDispatchWarps = kNumDispatchThreads / 32,
     uint32_t kNumMMANonEpilogueWarps = kNumNonEpilogueThreads / 32,
@@ -99,6 +104,8 @@ template <
 CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void
 sm100_fp8_fp4_mega_moe_ext_impl(
     void* y,
+    // Latent-MoE (cross-width) shared experts: the unreduced BF16 output beside `y`
+    void* shared_y,
     int* cumulative_local_expert_recv_stats,
     const uint32_t num_tokens,
     // FP32 `[kNumExpertsPerRank (+1 shared), kHidden]` norm scales of the local expert slots
@@ -146,6 +153,9 @@ sm100_fp8_fp4_mega_moe_ext_impl(
     DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
     constexpr bool kSharedBF16 = cute::is_same_v<shared_dtype_t, cutlass::bfloat16_t>;
     DG_STATIC_ASSERT(kSharedBF16 or cute::is_same_v<shared_dtype_t, cutlass::float_e4m3_t>, "Invalid shared expert type");
+    // Latent-MoE (cross-width) shared experts run FP8 with their own input/output width
+    constexpr bool kCrossWidthShared = kHasShared and (not kSharedBF16) and kSharedHidden != kHidden;
+    DG_STATIC_ASSERT(not kCrossWidthShared or kSharedHidden % BLOCK_K == 0, "Invalid shared hidden width");
     DG_STATIC_ASSERT(not kSharedBF16 or not kGatedActivation,
                      "BF16 shared experts run with ReLU^2 only");
     DG_STATIC_ASSERT(not kUseTrtllmWeights or not kGatedActivation, "TRT-LLM weights run with ReLU^2");
@@ -193,7 +203,7 @@ sm100_fp8_fp4_mega_moe_ext_impl(
         kNumMaxTokensPerRank, kNumTopk,
         kNumRingTokens, kNumSFRingTokens,
         /*with_sf=*/ true,
-        kNumSharedExperts, kWithPostExpertNorm, kSharedBF16, kHasShared
+        kNumSharedExperts, kWithPostExpertNorm, kSharedBF16, kHasShared, kSharedHidden
     );
     const auto workspace = buffer.workspace;
 
@@ -380,7 +390,13 @@ sm100_fp8_fp4_mega_moe_ext_impl(
         kNumExpertsPerRank,
         kNumSMs, kNumRanks,
         kNumRingBlocks, kNumLocalityDomains,
-        kNumSharedExperts>(
+        kNumSharedExperts,
+        math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
+        L1_SHAPE_N / BLOCK_N,
+        L2_SHAPE_N / BLOCK_N,
+        L1_SHAPE_N / BLOCK_N / 2,
+        L2_SHAPE_N / BLOCK_N / 2,
+        kSharedHidden>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,
@@ -1723,6 +1739,23 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                             (bank_group_idx ^ row_in_atom) * kNumBankGroupBytes;
                         auto packed = ptx::ld_shared(reinterpret_cast<float4*>(smem_ptr));
 
+                        // A cross-width shared expert's output cannot fold into the routed `y`:
+                        // write its per-rank BF16 row to `shared_y` directly (weights replicated,
+                        // no remote combine needed) and skip the post-expert norm (unsupported).
+                        if constexpr (kCrossWidthShared) {
+                            static_assert(not kWithPostExpertNorm, "Cross-width shared experts take no post-expert norm");
+                            if (task_info.is_shared()) {
+                                // The shared expert's tokens are this rank's own (weights replicated),
+                                // so the destination row is the token index itself, not the tile row
+                                const auto dst = reinterpret_cast<nv_bfloat16*>(shared_y) +
+                                    static_cast<uint64_t>(dst_token_idx) * kSharedHidden +
+                                    n_idx + (lane_idx % 16) * 8;
+                                ptx::st_evict_first(reinterpret_cast<uint4*>(dst),
+                                                    *reinterpret_cast<const uint4*>(&packed));
+                                continue;
+                            }
+                        }
+
                         // Post-expert norm: write the squared-norm partial of the unscaled BF16 output, then send
                         // `bf16(y * scale)`; combine applies `rsqrt(sum / kHidden + eps) * weight`
                         // NOTES: each half warp holds the 128 columns of one row, and the combine readiness signal after
@@ -1844,7 +1877,7 @@ sm100_fp8_fp4_mega_moe_ext_impl(
             // Read top-k slot indices: each lane reads one slot, then broadcast via exchange
             const int stored_topk_slot_idx = lane_idx < kNumTopk ?
                 static_cast<int>(buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[token_idx * kNumTopk + lane_idx]) :
-                (kNumSharedExperts > 0 and lane_idx == kNumTopk ? static_cast<int>(kNumTopk) : -1);
+                (kNumSharedExperts > 0 and not kCrossWidthShared and lane_idx == kNumTopk ? static_cast<int>(kNumTopk) : -1);
             const uint32_t total_mask = __ballot_sync(0xffffffff, stored_topk_slot_idx >= 0);
 
             // Wait for the ranks of the selected experts to finish their L2 writes
@@ -1863,7 +1896,7 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                 if (mask) {
                     // Shared slot goes first, then routed slots in top-k order
                     uint32_t slot_idx = __ffs(mask) - 1;
-                    if constexpr (kHasShared) {
+                    if constexpr (kHasShared and not kCrossWidthShared) {
                         if (mask & (1u << kNumTopk))
                             slot_idx = kNumTopk;
                     }

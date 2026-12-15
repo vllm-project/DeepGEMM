@@ -25,6 +25,7 @@ static void sm100_fp8_fp4_mega_moe_ext(
     const torch::stable::Tensor& l1_weights_sf, const torch::stable::Tensor& l2_weights_sf,
     const torch::stable::Tensor& shared_l1_weights, const torch::stable::Tensor& shared_l2_weights,
     const torch::stable::Tensor& shared_l1_weights_sf, const torch::stable::Tensor& shared_l2_weights_sf,
+    const torch::stable::Tensor& shared_y,
     const torch::stable::Tensor& sm_locality_domains,
     const std::optional<torch::stable::Tensor> cumulative_local_expert_recv_stats,
     const std::vector<int64_t>& sym_buffer_ptrs,
@@ -32,7 +33,7 @@ static void sm100_fp8_fp4_mega_moe_ext(
     const int& num_experts_per_rank,
     const int& num_shared_experts,
     const int& num_tokens, const int& num_tokens_for_block_m, const int& num_topk,
-    const int& hidden, const int& intermediate_hidden,
+    const int& hidden, const int& intermediate_hidden, const int& shared_hidden_size,
     const std::string& activation,
     const float& activation_clamp,
     const float& activation_alpha, const float& activation_beta,
@@ -138,17 +139,21 @@ static void sm100_fp8_fp4_mega_moe_ext(
         sf_smem_outer_dim, static_cast<int>(l2_weights_sf.stride(-1))
     );
 
-    // NOTES: without shared experts, or for the SF of BF16 shared experts, the routed maps keep the kernel params valid
+    // NOTES: without shared experts, or for the SF of BF16 shared experts, the routed maps keep the kernel params valid.
+    // A latent-MoE (cross-width) shared expert reads its own input width, so its L1 descriptors
+    // span `shared_hidden_size` instead of `hidden`
     const bool fp8_shared = num_shared_experts > 0 and not shared_bf16;
+    const bool cross_width = fp8_shared and shared_hidden_size > 0 and shared_hidden_size != hidden;
+    const int shared_l1_width = cross_width ? shared_hidden_size : hidden;
     auto tensor_map_shared_l1_acts = fp8_shared ? make_tma_2d_desc(
         shared_l1_acts,
-        hidden, num_max_tokens_per_rank,
+        shared_l1_width, num_max_tokens_per_rank,
         config.block_k, config.load_block_m,
         static_cast<int>(shared_l1_acts.stride(-2)),
         config.swizzle_acts_mode) : tensor_map_l1_acts;
     const auto tensor_map_shared_l1_acts_sf = fp8_shared ? make_tma_sf_desc(
         cute::UMMA::Major::MN, shared_l1_acts_sf,
-        static_cast<int>(shared_l1_acts_sf.size(0)), hidden,
+        static_cast<int>(shared_l1_acts_sf.size(0)), shared_l1_width,
         config.sf_block_m, kGranK,
         1, 0, 0, false,
         sf_smem_outer_dim, static_cast<int>(shared_l1_acts_sf.stride(-1))) : tensor_map_l1_acts_sf;
@@ -156,7 +161,7 @@ static void sm100_fp8_fp4_mega_moe_ext(
         make_tma_weights_2d_desc(shared_l1_weights, config.block_k, config.load_block_n, config.swizzle_weights_mode) : tensor_map_l1_weights;
     const auto tensor_map_shared_l1_weights_sf = fp8_shared ? make_tma_sf_desc(
         cute::UMMA::Major::MN, shared_l1_weights_sf,
-        shared_intermediate_hidden * l1_n_factor, hidden,
+        shared_intermediate_hidden * l1_n_factor, shared_l1_width,
         config.block_n, kGranK,
         1, 0, 0, false,
         sf_smem_outer_dim, static_cast<int>(shared_l1_weights_sf.stride(-1))) : tensor_map_l1_weights_sf;
@@ -182,7 +187,7 @@ static void sm100_fp8_fp4_mega_moe_ext(
         make_tma_weights_2d_desc(shared_l2_weights, config.block_k, config.load_block_n, config.swizzle_weights_mode) : tensor_map_l2_weights;
     const auto tensor_map_shared_l2_weights_sf = fp8_shared ? make_tma_sf_desc(
         cute::UMMA::Major::MN, shared_l2_weights_sf,
-        hidden, shared_intermediate_hidden,
+        shared_l1_width, shared_intermediate_hidden,
         config.block_n, kGranK,
         1, 0, 0, false,
         sf_smem_outer_dim, static_cast<int>(shared_l2_weights_sf.stride(-1))) : tensor_map_l2_weights_sf;
@@ -276,6 +281,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {},
         {}, {}, {},
+        {},
         {}
     >);
 }};
@@ -304,7 +310,8 @@ static void __instantiate_kernel() {{
         to_string(l1_weights.scalar_type()),
         y.scalar_type() == torch::headeronly::ScalarType::Float ? "float" : "nv_bfloat16",
         shared_bf16 ? "cutlass::bfloat16_t" : "cutlass::float_e4m3_t",
-        use_trtllm_weights ? "true" : "false"));
+        use_trtllm_weights ? "true" : "false",
+        (shared_hidden_size > 0 and not shared_bf16 ? shared_hidden_size : hidden)));
 
     // Launch
     jit->launch(
@@ -315,6 +322,7 @@ static void __instantiate_kernel() {{
             .cluster_dim = dim3(2, 1, 1),
         },
         y.mutable_data_ptr(),
+        shared_y.defined() ? shared_y.mutable_data_ptr() : nullptr,
         cumulative_local_expert_recv_stats_ptr,
         num_tokens,
         post_expert_norm_scales, post_expert_norm_eps,

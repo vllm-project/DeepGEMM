@@ -188,12 +188,14 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
           uint32_t kNumL1Clusters = kNumL1BlockNs / 2,
-          uint32_t kNumL2Clusters = kNumL2BlockNs / 2>
+          uint32_t kNumL2Clusters = kNumL2BlockNs / 2,
+          // Latent-MoE (cross-width) shared experts: their own input width and output width
+          uint32_t kSharedHidden = L1_SHAPE_K>
 struct MegaMoEScheduler {
     static constexpr bool kHasShared = kNumSharedExperts > 0;
     static constexpr uint32_t SHARED_L1_SHAPE_N = L1_SHAPE_N * kNumSharedExperts;
-    static constexpr uint32_t SHARED_L1_SHAPE_K = L1_SHAPE_K;
-    static constexpr uint32_t SHARED_L2_SHAPE_N = L2_SHAPE_N;
+    static constexpr uint32_t SHARED_L1_SHAPE_K = kSharedHidden;
+    static constexpr uint32_t SHARED_L2_SHAPE_N = kSharedHidden;
     static constexpr uint32_t SHARED_L2_SHAPE_K = L2_SHAPE_K * kNumSharedExperts;
     using task_info_t = TaskInfo<kHasShared>;
 

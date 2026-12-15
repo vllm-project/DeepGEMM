@@ -204,6 +204,13 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     num_shared_experts = args.num_shared_experts
     is_relu2 = args.activation == 'relu2'
     shared_bf16 = args.shared_dtype == 'bf16'
+    # A latent-MoE (cross-width) shared expert reads its own input width and
+    # returns its output beside `y`; FP8 only, no post-expert norm
+    shared_hidden_size = args.shared_hidden_size
+    cross_width = shared_hidden_size > 0
+    assert not cross_width or (num_shared_experts > 0 and not shared_bf16
+                               and not args.post_expert_norm and not args.rms_norm
+                               and arch_major == 10 and args.activation in ('swiglu', 'situ'))
     with_per_expert_norm = not is_bf16xbf16 and bool(args.post_expert_norm)
     is_fp8_ext = is_relu2 or with_per_expert_norm
     l1_factor = 1 if is_relu2 else 2
@@ -250,6 +257,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         activation=args.activation,
         shared_dtype=torch.bfloat16 if shared_bf16 else None,
         with_post_expert_norm=with_per_expert_norm,
+        shared_hidden_size=shared_hidden_size,
     )
     # Ranks choose one BLOCK_M from the mean tokens per rank: always on SM90, with `--block-m-hint` on SM100
     num_tokens_for_block_m = None
@@ -306,7 +314,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         global transformed_l1_weights, transformed_l2_weights, trtllm_l1_weights, trtllm_l2_weights, rms_weights
         global ref_shared_weights, transformed_shared_l1_weights, transformed_shared_l2_weights
         global cumulative_local_expert_recv_stats_fused, initial_cumulative_local_expert_recv_stats_fused, x_bf16
-        global local_shared_l1_x_sf
+        global local_shared_l1_x_sf, shared_x_fp8, ref_shared_x
         x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
         if shared_bf16:
             x_bf16 = torch.randn_like(x)
@@ -333,11 +341,17 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             topk_idx.masked_fill_(rand_mask < args.masked_ratio, -1)
             topk_weights.masked_fill_(topk_idx < 0, 0)
 
+        shared_input_width = shared_hidden_size if cross_width else hidden
+        if cross_width:
+            shared_x_bf16 = torch.randn((num_tokens, shared_hidden_size), dtype=torch.bfloat16, device='cuda')
+            shared_x_fp8, shared_x_scales = per_token_cast_to_fp8(shared_x_bf16, use_ue8m0=True, gran_k=32)
+            shared_x_sf = (shared_x_scales.view(torch.int) >> 23).to(torch.uint8).view(torch.int)
+            ref_shared_x = (shared_x_fp8, shared_x_scales)
         if num_shared_experts > 0:
             shared_l1_weights = torch.randn(
-                (1, shared_intermediate_hidden * l1_factor, hidden), dtype=torch.bfloat16, device='cuda') * hidden ** -0.5
+                (1, shared_intermediate_hidden * l1_factor, shared_input_width), dtype=torch.bfloat16, device='cuda') * shared_input_width ** -0.5
             shared_l2_weights = torch.randn(
-                (1, hidden, shared_intermediate_hidden), dtype=torch.bfloat16, device='cuda') * shared_intermediate_hidden ** -0.5
+                (1, shared_input_width, shared_intermediate_hidden), dtype=torch.bfloat16, device='cuda') * shared_intermediate_hidden ** -0.5
 
         if is_bf16xbf16:
             ref_x = (x, )
@@ -353,9 +367,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             x_sf = x_scales.contiguous() if arch_major == 9 else (x_scales.view(torch.int) >> 23).to(torch.uint8).view(torch.int)
             x, ref_x = (x_fp8, x_sf), (x_fp8, x_scales)
             if num_shared_experts > 0 and not shared_bf16:
-                shared_l1_x_sf = _to_shared_mega_moe_inference_sf_layout(x_sf, block_m, buffer.shared_l1_acts_sf.shape[0])
+                staged_sf = shared_x_sf if cross_width else x_sf
+                shared_l1_x_sf = _to_shared_mega_moe_inference_sf_layout(staged_sf, block_m, buffer.shared_l1_acts_sf.shape[0])
                 local_shared_l1_x_sf = shared_l1_x_sf if local_block_m == block_m else \
-                    _to_shared_mega_moe_inference_sf_layout(x_sf, local_block_m, buffer.shared_l1_acts_sf.shape[0])
+                    _to_shared_mega_moe_inference_sf_layout(staged_sf, local_block_m, buffer.shared_l1_acts_sf.shape[0])
 
             # Routed weights with per-32 scales, the shared expert's per `gran_k`
             is_fp8 = args.mma_type == 'fp8xfp8'
@@ -402,6 +417,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             buffer.x[:num_tokens].copy_(x[0])
             buffer.x_sf[:num_tokens].copy_(x[1])
             if num_shared_experts > 0 and not shared_bf16:
+                if cross_width:
+                    buffer.shared_l1_acts[:num_tokens].copy_(shared_x_fp8)
                 _copy_fp8_sf(buffer.shared_l1_acts_sf, shared_l1_x_sf if with_block_m_hint else local_shared_l1_x_sf,
                              num_tokens)
         buffer.topk_idx[:num_tokens].copy_(topk_idx)
@@ -412,6 +429,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         copy_inputs_to_buffer(with_block_m_hint)
 
         y = torch.empty((num_tokens, hidden), dtype=output_dtype, device='cuda')
+        shared_y = torch.empty((num_tokens, shared_hidden_size), dtype=torch.bfloat16, device='cuda') \
+            if cross_width else None
         is_trtllm = weight_layout == 'trtllm'
         kernel_kwargs = dict(
             y=y,
@@ -442,8 +461,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 shared_l1_weights=transformed_shared_l1_weights,
                 shared_l2_weights=transformed_shared_l2_weights
             )
+        if cross_width:
+            kernel_kwargs.update(shared_hidden_size=shared_hidden_size, shared_y=shared_y)
         (deep_gemm.bf16_mega_moe if is_bf16xbf16 else deep_gemm.fp8_fp4_mega_moe)(**kernel_kwargs)
-        return y, cumulative_local_expert_recv_stats_fused
+        return (y, shared_y), cumulative_local_expert_recv_stats_fused
 
     def post_expert_norm(y, scales, weights):
         y = y.float()
@@ -481,15 +502,21 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             scaled = slot_y * post_expert_norm_gamma
             slot_y = scaled * torch.rsqrt(scaled.square().mean(dim=-1, keepdim=True) + post_expert_norm_eps) * topk_weights[..., None]
 
-        # The combine: the shared expert, then the slots in top-k order, in FP32; RMSNorm normalizes the output-dtype sum
+        # The combine: the shared expert, then the slots in top-k order, in FP32; RMSNorm normalizes the output-dtype sum.
+        # A cross-width shared expert's output is a separate unreduced tensor beside `y`
         y = torch.zeros((num_tokens, hidden), dtype=torch.float, device='cuda')
+        ref_shared_y = None
         if num_shared_experts > 0:
             weights = torch.ones(num_tokens, device='cuda')
-            shared_y = (_bf16_expert(x_bf16, *ref_shared_weights, weights, args)
-                        if shared_bf16 else expert(*ref_x, *ref_shared_weights, weights))
-            if with_per_expert_norm:
-                shared_y = post_expert_norm(shared_y, all_scales[-1], weights)
-            y += shared_y.float()
+            shared_in = ref_shared_x if cross_width else (x_bf16 if shared_bf16 else ref_x)
+            shared_out = (_bf16_expert(x_bf16, *ref_shared_weights, weights, args)
+                          if shared_bf16 else expert(*shared_in, *ref_shared_weights, weights))
+            if cross_width:
+                ref_shared_y = shared_out
+            else:
+                if with_per_expert_norm:
+                    shared_out = post_expert_norm(shared_out, all_scales[-1], weights)
+                y += shared_out.float()
         for i in range(num_topk):
             y += slot_y[:, i]
         y = y.to(output_dtype)
@@ -500,7 +527,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         local_topk_idx = all_topk_idx - rank_idx * num_experts_per_rank
         num_recv_tokens_per_expert = torch.bincount(
             local_topk_idx[(local_topk_idx >= 0) & (local_topk_idx < num_experts_per_rank)], minlength=num_experts_per_rank)
-        return y, num_recv_tokens_per_expert.int()
+        return y, ref_shared_y, num_recv_tokens_per_expert.int()
 
     dist_print('Config:', once_in_node=True)
     dist_print(f' > MMA: {args.mma_type} (SM{arch_major}0)', once_in_node=True)
@@ -524,20 +551,31 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     dist_print('Running correctness tests:', once_in_node=True)
     for i in range(num_correctness_tests):
         create_inputs()
-        fused_y, fused_stats = (t.clone() for t in run_fused())
-        assert torch.equal(run_fused()[0], fused_y), 'Relaunch is not bit-identical'
+        fused_out, fused_stats = run_fused()
+        fused_y, fused_shared_y = (t.clone() if t is not None else None for t in fused_out)
+        relaunch = run_fused()[0]
+        assert torch.equal(relaunch[0], fused_y), 'Relaunch is not bit-identical'
+        if cross_width:
+            assert torch.equal(relaunch[1], fused_shared_y), 'Relaunch is not bit-identical'
         if use_trtllm_weights:
-            assert torch.equal(run_fused('native')[0], fused_y), 'TRT-LLM weights differ from native weights'
+            assert torch.equal(run_fused('native')[0][0], fused_y), 'TRT-LLM weights differ from native weights'
         if check_local_block_m:
-            assert torch.equal(run_fused(with_block_m_hint=False)[0], fused_y), 'The BLOCK_M hint changes the output'
-        ref_y, num_recv_tokens_per_expert = run_reference()
+            assert torch.equal(run_fused(with_block_m_hint=False)[0][0], fused_y), 'The BLOCK_M hint changes the output'
+        ref_y, ref_shared_y, num_recv_tokens_per_expert = run_reference()
         assert torch.equal(fused_stats, initial_cumulative_local_expert_recv_stats_fused + num_recv_tokens_per_expert)
+        # Hopper FP8 WGMMA accumulates with less than FP32 precision, so SM90 gets looser limits
+        max_diff, max_token_diff_limit = (1e-4, 3e-3) if arch_major == 9 else (1e-5, 1e-4)
         diff = calc_diff(fused_y, ref_y)
         max_token_diff = max(_calc_token_diff(fused_y, ref_y).tolist(), default=0)
         dist_print(f' > Accuracy (rank {rank_idx}): calc_diff={diff:.3e}, max_token_diff={max_token_diff:.3e}')
-        # Hopper FP8 WGMMA accumulates with less than FP32 precision, so SM90 gets looser limits
-        max_diff, max_token_diff_limit = (1e-4, 3e-3) if arch_major == 9 else (1e-5, 1e-4)
         assert diff < max_diff and max_token_diff < max_token_diff_limit, f'calc_diff={diff}, max_token_diff={max_token_diff}'
+        if cross_width:
+            shared_diff = calc_diff(fused_shared_y, ref_shared_y.float())
+            shared_max_token = max(_calc_token_diff(fused_shared_y, ref_shared_y).tolist(), default=0)
+            dist_print(f' > Shared expert accuracy (rank {rank_idx}): calc_diff={shared_diff:.3e}, '
+                       f'max_token_diff={shared_max_token:.3e}')
+            assert shared_diff < max_diff and shared_max_token < max_token_diff_limit, \
+                f'shared calc_diff={shared_diff}, shared max_token_diff={shared_max_token}'
         if (i + 1) % 100 == 0 or i == num_correctness_tests - 1:
             dist_print(f' > Correctness test #{i + 1}/{num_correctness_tests} passed', once_in_node=True)
     if is_fp8_ext or args.check_block_m_hint:
@@ -549,14 +587,19 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         eager = []
         for routes in inputs:
             topk_idx.copy_(routes)
-            eager.append(run_fused()[0].clone())
+            eager.append(run_fused()[0])
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             actual, _ = run_fused()
+        # NOTES: `run_fused` always returns `(y, shared_y)` (shared_y is None unless cross-width)
         for i in range(4):
             topk_idx.copy_(inputs[i % 2])
             graph.replay()
-            assert torch.equal(actual, eager[i % 2]), f'CUDA graph replay {i} differs from eager'
+            assert torch.equal(actual[0], eager[i % 2][0]), \
+                f'CUDA graph replay {i} differs from eager'
+            if cross_width:
+                assert torch.equal(actual[1], eager[i % 2][1]), \
+                    f'CUDA graph replay {i} shared output differs from eager'
         dist_print('CUDA graph replay with changing expert IDs passed', once_in_node=True)
     dist_print(once_in_node=True)
 
@@ -579,6 +622,8 @@ if __name__ == '__main__':
     parser.add_argument('--hidden', type=int, default=7168, help='Hidden size')
     parser.add_argument('--intermediate-hidden', type=int, default=3072, help='Intermediate hidden size')
     parser.add_argument('--num-shared-experts', type=int, default=1, help='Number of shared experts (use 0 to disable)')
+    parser.add_argument('--shared-hidden-size', type=int, default=0,
+                        help='Cross-width (latent-MoE) shared expert: its own input width (0 = same space)')
     parser.add_argument('--activation', type=str, default='swiglu', choices=('swiglu', 'swiglustep', 'situ', 'relu2'))
     parser.add_argument('--activation-clamp', type=float, default=10, help='Clamp value for activation')
     parser.add_argument('--activation-alpha', type=float, default=1.0, help='SwiGLU: gate * sigmoid(alpha * gate); SiTU alpha')
