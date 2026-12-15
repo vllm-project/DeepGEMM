@@ -15,7 +15,7 @@
 #include <deep_gemm/layout/mega_moe_ext.cuh>
 #include <deep_gemm/mma/sm100.cuh>
 #include <deep_gemm/epilogue/post_expert_norm.cuh>
-#include <deep_gemm/scheduler/mega_moe/inference.cuh>
+#include <deep_gemm/scheduler/mega_moe/decode_shaped.cuh>
 #include <deep_gemm/ptx/tcgen05.cuh>
 #include <deep_gemm/ptx/tma.cuh>
 #include <deep_gemm/ptx/math.cuh>
@@ -79,6 +79,10 @@ template <
     typename shared_dtype_t,
     // TRT-LLM MXFP4 ReLU^2 routed weights: both linears 32-row shuffled, block-swizzled SFs; shared ones stay native
     bool kUseTrtllmWeights,
+    // Launch variants: batch single-token remote SF loads into one round trip, and use evict-first routed weight
+    // loads + L1-first small-tile scheduling when one small M block covers each expert
+    bool kBatchedSFPulls = false,
+    bool kDecodeShaped = false,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * (kGatedActivation ? 2 : 1),
     uint32_t L1_SHAPE_K = kHidden,
@@ -373,14 +377,15 @@ sm100_fp8_fp4_mega_moe_ext_impl(
     cudaGridDependencySynchronize();
 
     // Task scheduler
-    auto scheduler = mega_moe::inference::MegaMoEScheduler<
+    auto scheduler = mega_moe::inference::DecodeShapedMegaMoEScheduler<
         BLOCK_M, BLOCK_N, BLOCK_K,
         L1_SHAPE_N, L1_SHAPE_K,
         L2_SHAPE_N, L2_SHAPE_K,
         kNumExpertsPerRank,
         kNumSMs, kNumRanks,
         kNumRingBlocks, kNumLocalityDomains,
-        kNumSharedExperts>(
+        kNumSharedExperts,
+        kDecodeShaped>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,
@@ -456,21 +461,26 @@ sm100_fp8_fp4_mega_moe_ext_impl(
         });
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
-        // Get SM offsets; the last SM publishes the expert's total count to its owner rank
-        #pragma unroll
-        for (uint32_t expert_idx = thread_idx; expert_idx < kNumExperts; expert_idx += kNumDispatchThreads) {
-            const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(shared_storage.expert_token_count[expert_idx]);
-            const auto old_status = ptx::atomic_add(workspace.get_expert_send_count_ptr(expert_idx), send_value);
-            shared_storage.expert_token_count[expert_idx] = static_cast<uint32_t>(old_status);
-            if (static_cast<uint32_t>(old_status >> 32) == kNumSMs - 1) {
-                const auto dst_rank_idx = expert_idx / kNumExpertsPerRank, dst_local_expert_idx = expert_idx % kNumExpertsPerRank;
-                const auto expert_status = (1ull << 32) | static_cast<uint32_t>(old_status + send_value);
-                ptx::st_relaxed_sys(
-                    sym_buffer.map(workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx), dst_rank_idx),
-                    expert_status);
-                ptx::red_add_relaxed_sys(
-                    sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(dst_local_expert_idx), dst_rank_idx),
-                    expert_status);
+        // Get SM offsets; the last participating SM publishes the expert's total count to its owner rank.
+        // SMs past the last input token own no tokens and skip the count exchange (keep SM 0 on an empty launch).
+        const uint32_t num_count_sms = cute::max(
+            1u, cute::min(kNumSMs, math::ceil_div(num_tokens, kNumDispatchWarps * kNumPullTokensPerWarp)));
+        if (sm_idx < num_count_sms) {
+            #pragma unroll
+            for (uint32_t expert_idx = thread_idx; expert_idx < kNumExperts; expert_idx += kNumDispatchThreads) {
+                const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(shared_storage.expert_token_count[expert_idx]);
+                const auto old_status = ptx::atomic_add(workspace.get_expert_send_count_ptr(expert_idx), send_value);
+                shared_storage.expert_token_count[expert_idx] = static_cast<uint32_t>(old_status);
+                if (static_cast<uint32_t>(old_status >> 32) == num_count_sms - 1) {
+                    const auto dst_rank_idx = expert_idx / kNumExpertsPerRank, dst_local_expert_idx = expert_idx % kNumExpertsPerRank;
+                    const auto expert_status = (1ull << 32) | static_cast<uint32_t>(old_status + send_value);
+                    ptx::st_relaxed_sys(
+                        sym_buffer.map(workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx), dst_rank_idx),
+                        expert_status);
+                    ptx::red_add_relaxed_sys(
+                        sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(dst_local_expert_idx), dst_rank_idx),
+                        expert_status);
+                }
             }
         }
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
@@ -597,21 +607,42 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                 (kNumPullTokens == 1 or lane_idx < num_current_pull_tokens) ? *sym_buffer.map(
                     buffer.input_topk_weights_buffer.get_base_ptr<float>() + src_token_topk_idx, stored_rank_idx) : 0.0f);
 
-            // Copy packed SFs cooperatively; a single token already has a column index.
-            #pragma unroll
-            for (uint32_t sf_batch_idx = 0; sf_batch_idx < kNumSFIters; ++ sf_batch_idx) {
-                const uint32_t sf_idx = sf_batch_idx * 32 + lane_idx;
-                const uint32_t pull_token_idx = sf_idx / kNumSFUint32;
-                const uint32_t sf_col_idx = kNumPullTokens == 1 ? sf_idx : sf_idx % kNumSFUint32;
-                const uint32_t rank_idx = get_stored_value(stored_rank_idx, pull_token_idx);
-                const uint32_t token_idx = get_stored_value(src_token_idx, pull_token_idx);
-                const uint32_t pool_token_idx = get_stored_value(stored_pool_token_idx, pull_token_idx);
-                if (sf_idx < num_current_pull_tokens * kNumSFUint32) {
-                    const auto remote_sf_ptr = sym_buffer.map(
-                        buffer.input_sf_buffer.get_data_buffer(token_idx).get_base_ptr<uint32_t>(), rank_idx);
-                    const uint32_t ring_block_idx = (pool_token_idx / BLOCK_M) % kNumRingBlocks;
-                    const uint32_t sf_ring_token_idx = ring_block_idx * SF_BLOCK_M + transform_sf_token_idx_in_block(pool_token_idx % BLOCK_M);
-                    local_sf_ptr[static_cast<uint64_t>(sf_col_idx) * kNumSFRingTokens + sf_ring_token_idx] = remote_sf_ptr[sf_col_idx];
+            // Copy packed SFs cooperatively; with `kBatchedSFPulls`, issue all remote loads before local stores
+            const auto get_sf_ring_token_idx = [&](const uint32_t pool_token_idx) {
+                return ((pool_token_idx / BLOCK_M) % kNumRingBlocks) * SF_BLOCK_M +
+                    transform_sf_token_idx_in_block(pool_token_idx % BLOCK_M);
+            };
+            if constexpr (kBatchedSFPulls and kNumPullTokens == 1) {
+                const auto remote_sf_ptr = sym_buffer.map(
+                    buffer.input_sf_buffer.get_data_buffer(src_token_idx).get_base_ptr<uint32_t>(), stored_rank_idx);
+                const uint32_t sf_ring_token_idx = get_sf_ring_token_idx(stored_pool_token_idx);
+                uint32_t sf_values[kNumSFIters];
+                #pragma unroll
+                for (uint32_t sf_batch_idx = 0; sf_batch_idx < kNumSFIters; ++ sf_batch_idx) {
+                    const uint32_t sf_col_idx = sf_batch_idx * 32 + lane_idx;
+                    sf_values[sf_batch_idx] = sf_col_idx < kNumSFUint32 ? remote_sf_ptr[sf_col_idx] : 0u;
+                }
+                #pragma unroll
+                for (uint32_t sf_batch_idx = 0; sf_batch_idx < kNumSFIters; ++ sf_batch_idx) {
+                    const uint32_t sf_col_idx = sf_batch_idx * 32 + lane_idx;
+                    if (sf_col_idx < kNumSFUint32)
+                        local_sf_ptr[static_cast<uint64_t>(sf_col_idx) * kNumSFRingTokens + sf_ring_token_idx] = sf_values[sf_batch_idx];
+                }
+            } else {
+                #pragma unroll
+                for (uint32_t sf_batch_idx = 0; sf_batch_idx < kNumSFIters; ++ sf_batch_idx) {
+                    const uint32_t sf_idx = sf_batch_idx * 32 + lane_idx;
+                    const uint32_t pull_token_idx = sf_idx / kNumSFUint32;
+                    const uint32_t sf_col_idx = kNumPullTokens == 1 ? sf_idx : sf_idx % kNumSFUint32;
+                    const uint32_t rank_idx = get_stored_value(stored_rank_idx, pull_token_idx);
+                    const uint32_t token_idx = get_stored_value(src_token_idx, pull_token_idx);
+                    const uint32_t pool_token_idx = get_stored_value(stored_pool_token_idx, pull_token_idx);
+                    if (sf_idx < num_current_pull_tokens * kNumSFUint32) {
+                        const auto remote_sf_ptr = sym_buffer.map(
+                            buffer.input_sf_buffer.get_data_buffer(token_idx).get_base_ptr<uint32_t>(), rank_idx);
+                        const uint32_t sf_ring_token_idx = get_sf_ring_token_idx(pool_token_idx);
+                        local_sf_ptr[static_cast<uint64_t>(sf_col_idx) * kNumSFRingTokens + sf_ring_token_idx] = remote_sf_ptr[sf_col_idx];
+                    }
                 }
             }
             __syncwarp();
@@ -994,19 +1025,21 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                             shared_storage.full_barriers[stage_idx].arrive(0u);
                         }
                     } else {
+                        constexpr uint64_t kWeightCacheHint = static_cast<uint64_t>(kDecodeShaped ?
+                            cute::TMA::CacheHintSm100::EVICT_FIRST : cute::TMA::CacheHintSm100::EVICT_NORMAL);
                         if constexpr (kUseTrtllmWeights) {
                             // Maps `(K, 4, 8, N / 32, E)` and `(4, 4, 8, K / 128, E * N / 128)` undo TRT's 32-row shuffle
-                            tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t, 5>(
+                            tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t, 5, kWeightCacheHint>(
                                 tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2,
                                 k_idx, 0u, 0u, n_idx / 32, expert_idx);
                             cute::SM100_TMA_2SM_LOAD_5D::copy(
                                 tensor_map_sfb_ptr, reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]),
-                                static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_NORMAL), shared_storage.smem_sfb[stage_idx],
+                                kWeightCacheHint, shared_storage.smem_sfb[stage_idx],
                                 0u, 0u, 0u, k_block_idx * (BLOCK_K / 128), (expert_idx * shape_n + n_idx) / 128);
                         } else {
-                            tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t, 4>(
+                            tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t, 4, kWeightCacheHint>(
                                 tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, half_n_idx, half_idx, expert_idx);
-                            tma::copy<BLOCK_N, 1, 0>(
+                            tma::copy<BLOCK_N, 1, 0, uint32_t, false, kWeightCacheHint>(
                                 tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
                         }
                         if (is_leader_cta) {

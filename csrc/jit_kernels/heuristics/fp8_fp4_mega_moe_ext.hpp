@@ -4,6 +4,31 @@
 
 namespace deep_gemm::fp8_fp4_ext {
 
+struct FP8FP4MegaMoEExtConfig: MegaMoEInferenceConfig {
+    bool batched_sf_pulls, decode_shaped;
+
+    friend std::ostream& operator << (std::ostream& os, const FP8FP4MegaMoEExtConfig& config) {
+        os << static_cast<const MegaMoEInferenceConfig&>(config)
+           << " [batched_sf_pulls=" << config.batched_sf_pulls
+           << ", decode_shaped=" << config.decode_shaped << "]";
+        return os;
+    }
+};
+
+static std::pair<bool, bool> get_launch_variants_for_fp8_fp4_mega_moe_ext(
+    const int& num_ranks, const int& num_experts, const int& num_tokens, const int& num_topk,
+    const int& hidden, const int& block_m, const int& num_pull_tokens) {
+    // When one M block covers an expert (expected + 1 sigma), batch multi-iteration single-token SF pulls
+    // (`hidden > 4096`, i.e. > 32 uint32s per token) into one NVLink round trip. Keep decode-shaped evict-first
+    // weight loads and L1-first scheduling on small tiles (`block_m <= 64`), where L2 retains reused activations.
+    const float num_expected_tokens = static_cast<float>(num_tokens) * num_ranks * num_topk / num_experts;
+    const float num_covered_tokens = num_expected_tokens + std::sqrt(num_expected_tokens);
+    const bool single_block_m = num_covered_tokens <= block_m;
+    const bool batched_sf_pulls = single_block_m and num_pull_tokens == 1 and hidden > 4096;
+    const bool decode_shaped = single_block_m and block_m <= 64;
+    return {batched_sf_pulls, decode_shaped};
+}
+
 static std::pair<int, int> get_pipeline_config_for_mega_moe_inference(
     const int& smem_capacity,
     const int& num_experts, const int& hidden,
@@ -75,7 +100,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_inference(
     return {num_stages, smem_fixed + num_stages * smem_size_per_stage};
 }
 
-static MegaMoEInferenceConfig get_mega_moe_inference_config(
+static FP8FP4MegaMoEExtConfig get_mega_moe_inference_config(
     const int& num_ranks, const int& num_experts, const int& num_experts_per_rank,
     const int& num_max_tokens_per_rank, const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
@@ -118,16 +143,22 @@ static MegaMoEInferenceConfig get_mega_moe_inference_config(
         num_dispatch_threads / 32, num_epilogue_threads / 32,
         mma_kind, gated_activation);
 
-    const auto config = MegaMoEInferenceConfig(
-        block_m, block_n, block_k,
-        load_block_m, load_block_n, store_block_m,
-        sf_block_m, sf_block_n,
-        num_ring_tokens, is_mma_with_sf(mma_kind) ? num_sf_ring_tokens : 0,
-        swizzle_acts_mode, swizzle_weights_mode,
-        num_stages, smem_size,
-        num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
-        num_bytes_per_pull, num_pull_tokens
-    );
+    const auto [batched_sf_pulls, decode_shaped] = get_launch_variants_for_fp8_fp4_mega_moe_ext(
+        num_ranks, num_experts, num_tokens, num_topk, hidden, block_m, num_pull_tokens);
+
+    const auto config = FP8FP4MegaMoEExtConfig{
+        MegaMoEInferenceConfig(
+            block_m, block_n, block_k,
+            load_block_m, load_block_n, store_block_m,
+            sf_block_m, sf_block_n,
+            num_ring_tokens, is_mma_with_sf(mma_kind) ? num_sf_ring_tokens : 0,
+            swizzle_acts_mode, swizzle_weights_mode,
+            num_stages, smem_size,
+            num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
+            num_bytes_per_pull, num_pull_tokens
+        ),
+        batched_sf_pulls, decode_shaped
+    };
 
     // Print configs for the first time
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {

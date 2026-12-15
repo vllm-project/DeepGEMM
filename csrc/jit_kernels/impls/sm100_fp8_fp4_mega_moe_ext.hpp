@@ -276,7 +276,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {},
         {}, {}, {},
-        {}
+        {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -304,7 +304,9 @@ static void __instantiate_kernel() {{
         to_string(l1_weights.scalar_type()),
         y.scalar_type() == torch::headeronly::ScalarType::Float ? "float" : "nv_bfloat16",
         shared_bf16 ? "cutlass::bfloat16_t" : "cutlass::float_e4m3_t",
-        use_trtllm_weights ? "true" : "false"));
+        use_trtllm_weights ? "true" : "false",
+        config.batched_sf_pulls ? "true" : "false",
+        config.decode_shaped ? "true" : "false"));
 
     // Launch
     jit->launch(
