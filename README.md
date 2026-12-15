@@ -176,6 +176,19 @@ Its recipe is `(1, 1, 128)`, the default there: `buffer.x_sf` holds one FP32 sca
 FP8 routed and shared weights take `float32` 128x128 block scales, `[E, N / 128, K / 128]`, through `transform_weights_for_mega_moe`.
 `transform_weights_for_mega_moe` also re-encodes the weights and SF for SM90, first raises FP4 groups more than 11 exponents below their row maximum (re-rounding their codes), then asserts that the SF exponents of each FP4 weight row span at most 11; 32-element groups with all-zero codes are exempt (without the weights, only 128-channel blocks whose 4 exponents are all 0), and rows with a maximum exponent below 7 (such as zero padding) get a zero scale.
 
+For SM90 FP8 prefill with zero or one shared expert, pass `mma_type='fp8xfp8', split_stages=True` to
+`get_symm_buffer_for_mega_moe` on all ranks. At `BLOCK_M=128` the first kernel handles dispatch, routed FC1
+and the shared expert. The second runs routed FC2 and combine. This costs one extra launch and a local
+pool for all routed FP8 intermediates and FP32 scales, including per-expert padding. The buffer allocates
+the pool once, even when smaller tiles use the original single kernel. The flag defaults to `False`.
+Use the same `num_tokens_for_block_m` on all ranks when their token counts differ.
+
+Without a shared expert, both stages use 128×256×128 tiles when `hidden` is divisible by 512,
+`intermediate_hidden` is divisible by 256, and there are at most 64 ranks.
+One FC1 tile then produces a full 128-channel scale group after SwiGLU. For `hidden=4096`,
+each dispatch warp pulls a full row and can publish up to eight rows together when the ring has room.
+Other supported two-stage configurations use 128×128 tiles.
+
 For the full example with multi-process setup and benchmarking, please refer to `tests/test_mega_moe_inference.py` (the `_inference` names); `tests/test_mega_moe_ext.py` checks the legacy names against a PyTorch reference.
 
 For native NVFP4 routed experts with fused MXFP8 or BF16 shared experts, use

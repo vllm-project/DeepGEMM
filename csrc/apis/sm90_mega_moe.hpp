@@ -212,7 +212,8 @@ static void sm90_fp8_fp4_mega_moe_api(
     const bool& fast_math,
     const float& activation_alpha,
     const float& activation_beta,
-    const std::optional<int64_t>& num_tokens_for_block_m
+    const std::optional<int64_t>& num_tokens_for_block_m,
+    const std::optional<std::tuple<torch::stable::Tensor, torch::stable::Tensor>>& split_workspace
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
@@ -290,6 +291,23 @@ static void sm90_fp8_fp4_mega_moe_api(
                         std::nullopt, true, false, sf_dtype);
     }
 
+    if (split_workspace) {
+        // A routed token can visit at most min(topk, local experts) distinct experts on this rank.
+        // Each expert can add up to 127 rows of padding to its last M block.
+        DG_HOST_ASSERT(routed_fp8 and num_shared_experts <= 1);
+        const auto& [acts, sf] = *split_workspace;
+        const auto max_routes = static_cast<int64_t>(num_max_tokens_per_rank) * static_cast<int64_t>(sym_buffer_ptrs.size()) *
+                                std::min(num_topk, num_experts_per_rank);
+        DG_HOST_ASSERT(acts.device() == y.device() and sf.device() == y.device());
+        DG_HOST_ASSERT(acts.scalar_type() == torch::headeronly::ScalarType::Float8_e4m3fn);
+        DG_HOST_ASSERT(acts.dim() == 2 and acts.size(1) == intermediate_hidden and acts.is_contiguous());
+        const int rows = checked_int(acts.size(0));
+        DG_HOST_ASSERT(rows % 128 == 0 and rows >= max_routes + 127 * num_experts_per_rank);
+        DG_HOST_ASSERT(sf.scalar_type() == torch::headeronly::ScalarType::Float);
+        DG_HOST_ASSERT(sf.dim() == 2 and sf.size(0) == rows and sf.size(1) == intermediate_hidden / 128);
+        DG_HOST_ASSERT(sf.stride(0) == 1 and sf.stride(1) == rows);
+    }
+
     // Check stats counter
     if (cumulative_local_expert_recv_stats.has_value()) {
         DG_HOST_ASSERT(cumulative_local_expert_recv_stats->scalar_type() == torch::headeronly::ScalarType::Int);
@@ -334,7 +352,7 @@ static void sm90_fp8_fp4_mega_moe_api(
                           num_tokens, checked_int(num_tokens_for_block_m.value_or(num_tokens)), num_topk,
                           hidden, intermediate_hidden,
                           activation_clamp, activation == "swiglustep", activation_alpha, activation_beta, fast_math,
-                          routed_fp8);
+                          routed_fp8, MegaMoEActivation::kSwiGLU, std::nullopt, split_workspace);
 
     // Zero the entire symmetric buffer for debug mode
     // NOTES: caller must re-copy inputs into the buffer before each kernel call
@@ -490,7 +508,9 @@ static void sm90_fp8_fp4_mega_moe(
     const bool& fast_math,
     const double& activation_alpha,
     const double& activation_beta,
-    const std::optional<int64_t>& num_tokens_for_block_m) {
+    const std::optional<int64_t>& num_tokens_for_block_m,
+    const std::optional<torch::stable::Tensor>& split_acts,
+    const std::optional<torch::stable::Tensor>& split_sf) {
     DG_HOST_ASSERT(recipe.size() == 3);
     mega_moe::sm90::sm90_fp8_fp4_mega_moe_api(
         y, {l1_weights, l1_weights_sf}, {l2_weights, l2_weights_sf},
@@ -502,7 +522,8 @@ static void sm90_fp8_fp4_mega_moe(
         {mega_moe::sm90::checked_int(recipe[0]), mega_moe::sm90::checked_int(recipe[1]),
          mega_moe::sm90::checked_int(recipe[2])},
         activation, to_optional_float(activation_clamp_opt), fast_math,
-        static_cast<float>(activation_alpha), static_cast<float>(activation_beta), num_tokens_for_block_m);
+        static_cast<float>(activation_alpha), static_cast<float>(activation_beta), num_tokens_for_block_m,
+        make_optional_tensor_pair(split_acts, split_sf));
 }
 
 static void bf16_nvfp4_mega_moe(
@@ -540,7 +561,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(deep_gemm, m) {
     m.def("get_symm_buffer_size_for_sm90_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, str mma_type, str activation, int num_shared_experts) -> (int, int[])");
     m.def("_slice_symm_buffer_for_sm90_mega_moe(Tensor(a) buffer, int[] layout_info) -> (Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a))");
     m.def("bf16_nvfp4_mega_moe(Tensor(a!) y, Tensor l1_weights, Tensor l1_weights_sf, Tensor l2_weights, Tensor l2_weights_sf, Tensor l1_global_scales, Tensor l2_global_scales, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, str activation, float activation_alpha, float activation_beta, int? num_tokens_for_block_m) -> ()");
-    m.def("sm90_fp8_fp4_mega_moe(Tensor(a!) y, Tensor l1_weights, Tensor l1_weights_sf, Tensor l2_weights, Tensor l2_weights_sf, Tensor? shared_l1_weights, Tensor? shared_l1_weights_sf, Tensor? shared_l2_weights, Tensor? shared_l2_weights_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, int? num_tokens_for_block_m) -> ()");
+    m.def("sm90_fp8_fp4_mega_moe(Tensor(a!) y, Tensor l1_weights, Tensor l1_weights_sf, Tensor l2_weights, Tensor l2_weights_sf, Tensor? shared_l1_weights, Tensor? shared_l1_weights_sf, Tensor? shared_l2_weights, Tensor? shared_l2_weights_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, int? num_tokens_for_block_m, Tensor(d!)? split_acts=None, Tensor(e!)? split_sf=None) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(deep_gemm, CompositeExplicitAutograd, m) {
