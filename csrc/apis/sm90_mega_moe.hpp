@@ -18,8 +18,7 @@
 #include <deep_gemm/scheduler/mega_moe.cuh>
 
 #include "../runtime/runtime.hpp"
-// NOTES: the SM90 heuristics go first, as `impls/sm90_fp8_fp4_mega_moe.hpp` (byte-identical to the frozen SM90 code)
-// expects them from its `heuristics/mega_moe.hpp` include
+// Include the SM90 heuristics before the kernel implementation.
 #include "../jit_kernels/heuristics/mega_moe_sm90.hpp"
 #include "../jit_kernels/impls/sm90_fp8_fp4_mega_moe.hpp"
 #include "mega_moe_inference.hpp"
@@ -46,7 +45,11 @@ static int get_block_m_for_sm90_mega_moe(
     return block_m;
 }
 
-static SymmBufferLayoutInfo build_sm90_symm_buffer_layout(
+struct SM90BufferLayoutInfo : SymmBufferLayoutInfo {
+    bool enable_pull_dedup;
+};
+
+static SM90BufferLayoutInfo build_sm90_symm_buffer_layout(
     const int& num_ranks, const int& num_experts,
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
@@ -57,6 +60,13 @@ static SymmBufferLayoutInfo build_sm90_symm_buffer_layout(
     DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep" or activation == "situ");
     DG_HOST_ASSERT(num_shared_experts >= 0);
 
+    // Read the switch once for both the size check and the JIT specialization.
+    SM90BufferLayoutInfo layout_info;
+    layout_info.enable_pull_dedup = num_ranks > 1 and num_topk > 1 and
+        deep_jit::get_env<int>("DG_MEGA_MOE_PULL_DEDUP", 0) != 0;
+    if (layout_info.enable_pull_dedup)
+        DG_HOST_ASSERT(static_cast<uint64_t>(num_max_tokens_per_rank) * num_topk <= (1ull << 30));
+
     // Parse MMA type
     const auto mma_kind = mma_type == "bf16xnvfp4" ? MmaKind::BF16 : parse_mma_kind(mma_type);
     const auto with_sf = is_mma_with_sf(mma_kind);
@@ -65,7 +75,9 @@ static SymmBufferLayoutInfo build_sm90_symm_buffer_layout(
 
     const auto num_experts_per_rank = num_experts / num_ranks;
     const auto num_active_topk = std::min(num_topk, num_experts_per_rank);
-    const auto num_max_routed_tokens = num_max_tokens_per_rank * num_ranks * num_active_topk;
+    const auto routed_capacity = static_cast<uint64_t>(num_max_tokens_per_rank) * num_ranks * num_active_topk;
+    DG_HOST_ASSERT(routed_capacity <= std::numeric_limits<int>::max() - layout::kMaxCandidateBlockM);
+    const int num_max_routed_tokens = static_cast<int>(routed_capacity);
 
     // Shared
     const int shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
@@ -94,7 +106,7 @@ static SymmBufferLayoutInfo build_sm90_symm_buffer_layout(
         nullptr, hidden, intermediate_hidden,
         num_ranks, num_experts, num_max_tokens_per_rank,
         num_topk, num_ring_tokens, num_sf_ring_tokens, with_sf,
-        num_shared_experts, num_mma_elem_bits, sf_gran_k, 0
+        num_shared_experts, num_mma_elem_bits, sf_gran_k, 0, layout_info.enable_pull_dedup
     );
 
     // Check SF buffer requirements
@@ -104,7 +116,6 @@ static SymmBufferLayoutInfo build_sm90_symm_buffer_layout(
         DG_HOST_ASSERT(num_sf_ring_tokens % 4 == 0);
     }
 
-    SymmBufferLayoutInfo layout_info;
     layout_info.num_bytes = mega_buffer.get_num_bytes();
     layout_info.input_token_base = reinterpret_cast<int64_t>(mega_buffer.input_token_buffer.base);
     layout_info.input_sf_base = reinterpret_cast<int64_t>(mega_buffer.input_sf_buffer.base);
@@ -334,7 +345,7 @@ static void sm90_fp8_fp4_mega_moe_api(
                           num_tokens, checked_int(num_tokens_for_block_m.value_or(num_tokens)), num_topk,
                           hidden, intermediate_hidden,
                           activation_clamp, activation == "swiglustep", activation_alpha, activation_beta, fast_math,
-                          routed_fp8);
+                          routed_fp8, layout_info.enable_pull_dedup);
 
     // Zero the entire symmetric buffer for debug mode
     // NOTES: caller must re-copy inputs into the buffer before each kernel call
@@ -428,7 +439,7 @@ static void bf16_nvfp4_mega_moe(
                           num_tokens, block_m_num_tokens, num_topk,
                           hidden, intermediate_hidden,
                           std::numeric_limits<float>::infinity(), false, activation_alpha, activation_beta, false,
-                          false,
+                          false, layout_info.enable_pull_dedup,
                           activation == "situ" ? MegaMoEActivation::kSiTU : MegaMoEActivation::kSwiGLU,
                           std::make_pair(l1_global_scales, l2_global_scales));
 

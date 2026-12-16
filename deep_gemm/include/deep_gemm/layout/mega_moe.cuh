@@ -373,6 +373,9 @@ struct MegaMoEBuffer {
            combine_token_buffer,
            combine_norm_buffer;
 
+    // Optional SM90 pull staging, indexed locally by [source rank, source token].
+    Buffer staging_token_buffer, staging_sf_buffer, staging_ready_buffer;
+
     CUTLASS_HOST_DEVICE
     MegaMoEBuffer(void* base,
                   const uint32_t& hidden,
@@ -387,7 +390,8 @@ struct MegaMoEBuffer {
                   const uint32_t& num_shared_experts = 0,
                   const uint32_t& num_mma_elem_bits_opt = 0,
                   const uint32_t& sf_gran_k = 32,
-                  const uint32_t& shared_num_mma_elem_bits_opt = 0) {
+                  const uint32_t& shared_num_mma_elem_bits_opt = 0,
+                  const bool enable_pull_dedup = false) {
         // Workspace
         workspace = Workspace(base, num_ranks, num_experts,
                               num_max_tokens_per_rank, num_topk, num_ring_tokens);
@@ -472,11 +476,16 @@ struct MegaMoEBuffer {
         combine_norm_buffer = Buffer(
             layout::Data((num_mma_elem_bits == 4 or num_mma_elem_bits == 16) ? hidden / 128 * sizeof(float) : 0, false),
             num_topk, num_max_tokens_per_rank, combine_token_buffer.get_end_ptr());
+
+        const auto slots = enable_pull_dedup ? num_max_tokens_per_rank : 0u;
+        staging_token_buffer = Buffer(input_token_layout, num_ranks, slots, combine_norm_buffer.get_end_ptr());
+        staging_sf_buffer = Buffer(input_sf_layout, num_ranks, slots, staging_token_buffer.get_end_ptr());
+        staging_ready_buffer = Buffer(layout::Data(sizeof(uint32_t), false), num_ranks, slots, staging_sf_buffer.get_end_ptr());
     }
 
     CUTLASS_HOST_DEVICE
     int64_t get_num_bytes() const {
-        return static_cast<uint8_t*>(combine_norm_buffer.get_end_ptr())
+        return static_cast<uint8_t*>(staging_ready_buffer.get_end_ptr())
                - reinterpret_cast<uint8_t*>(workspace.signals);
     }
 };

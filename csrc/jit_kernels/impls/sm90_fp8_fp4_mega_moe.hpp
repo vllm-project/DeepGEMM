@@ -37,6 +37,7 @@ static void sm90_fp8_fp4_mega_moe(
     const float& activation_beta,
     const bool& fast_math,
     const bool& routed_fp8,
+    const bool& enable_pull_dedup,
     const MegaMoEActivation& activation = MegaMoEActivation::kSwiGLU,
     const std::optional<std::pair<torch::stable::Tensor, torch::stable::Tensor>>& nvfp4_global_scales = std::nullopt
 ) {
@@ -162,6 +163,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
+        {},
         {}
     >);
 }};
@@ -186,7 +188,8 @@ static void __instantiate_kernel() {{
         fast_math ? "true" : "false",
         config.pingpong ? "true" : "false",
         routed_fp8 ? "true" : "false",
-        routed_nvfp4 ? "true" : "false"));
+        routed_nvfp4 ? "true" : "false",
+        enable_pull_dedup ? "true" : "false"));
 
     // Launch
     jit->launch(
