@@ -30,7 +30,7 @@ static void sm100_fp8_fp4_mega_moe_inference(
     const int& rank_idx, const int& num_max_tokens_per_rank,
     const int& num_experts_per_rank,
     const int& num_shared_experts,
-    const int& num_tokens, const int& num_topk,
+    const int& num_tokens, const int& num_tokens_for_block_m, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const std::string& activation,
     const float& activation_clamp,
@@ -52,10 +52,10 @@ static void sm100_fp8_fp4_mega_moe_inference(
     const auto kernel_activation_clamp = use_situ ? std::numeric_limits<float>::infinity() : activation_clamp;
     DG_HOST_ASSERT(not use_situ or (activation_alpha > 0 and activation_beta >= 0));
 
-    // Heuristics
+    // Heuristics: the tiles follow `num_tokens_for_block_m`, the kernel runs `num_tokens` rows
     const auto config = get_mega_moe_inference_config(
         num_ranks, num_experts, num_experts_per_rank,
-        num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
+        num_max_tokens_per_rank, num_tokens_for_block_m, num_topk, hidden, intermediate_hidden,
         num_ring_tokens, num_sf_ring_tokens,
         MmaKind::MXFP8FP4);
 

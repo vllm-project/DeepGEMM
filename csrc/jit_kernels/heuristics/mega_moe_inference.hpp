@@ -74,8 +74,20 @@ static int get_num_sms_for_mega_moe_inference() {
     return num_sms;
 }
 
-// NOTES: `parse_mma_kind`, `get_num_mma_elem_bytes`, `is_mma_with_sf` and `get_mma_sf_gran_k` come from
-// `mega_moe.hpp` (shared with SM90), where `fp4xfp4` parses to NVFP4
+static MmaKind parse_mma_kind(const std::string& mma_type_str) {
+    if (mma_type_str == "bf16xbf16")
+        return MmaKind::BF16;
+    DG_HOST_ASSERT(mma_type_str == "fp8xfp4" or mma_type_str == "fp8xfp8");
+    return MmaKind::MXFP8FP4;
+}
+
+static int get_num_mma_elem_bytes(const MmaKind& mma_kind) {
+    return mma_kind == MmaKind::BF16 ? 2 : 1;
+}
+
+static bool is_mma_with_sf(const MmaKind& mma_kind) {
+    return mma_kind == MmaKind::MXFP8FP4;
+}
 
 static std::tuple<int, int, int, int, int> get_block_config_for_mega_moe_inference(
     const int& num_ranks, const int& num_experts,
@@ -101,24 +113,9 @@ static std::tuple<int, int, int, int, int> get_block_config_for_mega_moe_inferen
         }
     }
     
-    // B300 EP4 tuning for NVFP4 decode: a wider tile tolerates skewed routing
-    // without splitting a hot expert into additional weight-loading tasks.
-    // Keep the public tile query and kernel launch on the same selection path.
-    if (mma_kind == MmaKind::NVFP4 and num_ranks == 4 and num_experts == 256 and num_topk == 8 and
-        num_tokens >= 32 and num_tokens <= 64 and
-        jit->device.get_arch_major() == 10 and jit->device.get_arch_minor() == 3 and
-        runtime->get_num_sms() == 148)
-        block_m = 64;
+    const int store_block_m = block_m <= 16 ? 8 : block_m <= 64 ? 16 : block_m <= 192 ? 32 : 40;
 
-    int store_block_m = block_m <= 16 ? 8 : block_m <= 64 ? 16 : block_m <= 192 ? 32 : 40;
-    // Tuning override; must divide `block_m / 2` in whole 8-row atoms
-    if (const auto override_store_block_m = deep_jit::get_env<int>("DG_MEGA_MOE_STORE_BLOCK_M"); override_store_block_m > 0) {
-        DG_HOST_ASSERT(override_store_block_m % 8 == 0 and (block_m / 2) % override_store_block_m == 0);
-        store_block_m = override_store_block_m;
-    }
-
-    // 128 bytes of K per tile, in elements -- NVFP4 packs two elements per byte
-    const int block_k = 1024 / get_element_bits(mma_kind);
+    const int block_k = 128 / get_num_mma_elem_bytes(mma_kind);
 
     // Check whether our `block_m` lies in `kCandidateBlockM`
     DG_HOST_ASSERT(std::any_of(
@@ -141,7 +138,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_inference(
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
-    const int num_mma_elem_bits = get_element_bits(mma_kind);
+    const int num_mma_elem_bytes = get_num_mma_elem_bytes(mma_kind);
 
     // Always multicast on A
     const int load_block_m = block_m / 2;
@@ -155,7 +152,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_inference(
 
     // C/D output region: max of L1 output staging and L2 BF16 staging.
     const auto num_epilogue_warpgroups = num_epilogue_warps / 4;
-    const int smem_cd_l1 = num_epilogue_warpgroups * store_block_m * ((block_n / 2) * num_mma_elem_bits / 8) * kNumTMAStoreStages;
+    const int smem_cd_l1 = num_epilogue_warpgroups * store_block_m * (block_n / 2) * kNumTMAStoreStages * get_num_mma_elem_bytes(mma_kind);
     const int smem_cd_l2 = num_epilogue_warpgroups * store_block_m * block_n * static_cast<int>(sizeof(nv_bfloat16));
     const int smem_cd = align(std::max(smem_cd_l1, smem_cd_l2), kSmemAlignment);
 
@@ -168,8 +165,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_inference(
     const int smem_barriers = (num_dispatch_warps + kNumEpilogueStages * 2 + num_epilogue_warps * 2 + kNumScheduleStages * 2) * 8;
 
     // Amax warp-pair reduction buffer for SwiGLU's cross-warp amax exchange.
-    // NOTES: NVFP4 does not need it, as one warp covers exactly one 16-element SF group
-    const int smem_amax_reduction = mma_kind == MmaKind::MXFP8FP4 ?
+    const int smem_amax_reduction = is_mma_with_sf(mma_kind) ?
         store_block_m * num_epilogue_warps * static_cast<int>(sizeof(float)) : 0;
 
     // Tensor memory pointer
@@ -180,9 +176,8 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_inference(
     const int smem_sfb_per_stage = is_mma_with_sf(mma_kind) ? sf_block_n * (block_k / gran_k) : 0;
 
     // Per-stage: A tile + B tile + optional SF tiles + full/empty barriers.
-    // NOTES: sizes use `num_mma_elem_bits / 8` (not bytes) to support sub-byte NVFP4 elements
-    const int smem_a_size_per_stage = load_block_m * block_k * num_mma_elem_bits / 8;
-    const int smem_b_size_per_stage = block_n * block_k * num_mma_elem_bits / 8;
+    const int smem_a_size_per_stage = load_block_m * block_k * num_mma_elem_bytes;
+    const int smem_b_size_per_stage = block_n * block_k * num_mma_elem_bytes;
     DG_HOST_ASSERT(smem_a_size_per_stage % kSmemAlignment == 0);
     DG_HOST_ASSERT(smem_b_size_per_stage % kSmemAlignment == 0);
     const int smem_stage_barriers = 2 * 8;
@@ -215,12 +210,11 @@ static MegaMoEInferenceConfig get_mega_moe_inference_config(
     const int load_block_m = block_m / 2;
     const int load_block_n = block_n;
     const auto [sf_block_m, sf_block_n] = is_mma_with_sf(mma_kind) ?
-        SM100ArchSpec::get_sf_uttcp_aligned_block_sizes(block_m, block_n, mma_kind) : std::pair(0, 0);
-    // NOTES: FP8 activations, FP8 weights, and FP4 weights (unpacked to 8-bit in smem,
-    // or kept packed for NVFP4) all use 128B swizzle
+        SM100ArchSpec::get_sf_uttcp_aligned_block_sizes(block_m, block_n, MmaKind::MXFP8FP4) : std::pair(0, 0);
+    // NOTES: FP8 activations, FP8 weights, and FP4 weights unpacked to 8-bit in smem all use 128B swizzle
     const int swizzle_acts_mode = 128;
     const int swizzle_weights_mode = 128;
-    const int gran_k = get_mma_sf_gran_k(mma_kind);
+    const int gran_k = 32;
 
     // Thread layout
     const int num_dispatch_threads = 128;
@@ -228,17 +222,11 @@ static MegaMoEInferenceConfig get_mega_moe_inference_config(
 
     // Dispatch config
     auto [num_bytes_per_pull, num_pull_tokens] = mega_moe::get_pull_config(
-        hidden * get_element_bits(mma_kind) / 8);
+        hidden * get_num_mma_elem_bytes(mma_kind));
     // Fork: as before the inference rework, pull an FP8 token of at most 8 KiB in one chunk. Upstream's two chunks
-    // for 6-8 KiB tokens slow top-8 dispatch at 8 or more ranks by up to 11% (e.g. hidden 7168, intermediate 2048)
+    // for 6-8 KiB tokens slow top-8 dispatch as ranks grow (hidden 7168, intermediate 2048: 1.16x at 16 ranks, 1.2x at 32)
     if (mma_kind == MmaKind::MXFP8FP4 and num_pull_tokens == 1 and hidden <= 8192)
         num_bytes_per_pull = hidden;
-    // Tuning override of the bytes per pull chunk (one token per pull); must divide the token bytes
-    if (const auto override_bytes_per_pull = deep_jit::get_env<int>("DG_MEGA_MOE_BYTES_PER_PULL"); override_bytes_per_pull > 0) {
-        DG_HOST_ASSERT(override_bytes_per_pull % 16 == 0 and (hidden * get_element_bits(mma_kind) / 8) % override_bytes_per_pull == 0);
-        num_bytes_per_pull = override_bytes_per_pull;
-        num_pull_tokens = 1;
-    }
 
     // Pipeline
     const auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe_inference(

@@ -14,10 +14,6 @@ namespace deep_gemm::layout::inference {
 
 static constexpr int kNumCandidateBlockMs = 6;
 static constexpr int kCandidateBlockM[kNumCandidateBlockMs] = {16, 32, 64, 128, 192, 240};
-
-// SM90 128x128 block weight SF: each pipeline stage loads a box of 4 FP32 block scales into storage padded to 128 bytes for TMA
-static constexpr uint32_t kNumBlockSFWords = 4;
-static constexpr uint32_t kNumBlockSFStageWords = 32;
 static constexpr int kMaxCandidateBlockM = 240;
 static constexpr int kMinCandidateBlockM = 16;
 static constexpr int kLCMCandidateBlockM = 1920;
@@ -369,8 +365,7 @@ struct MegaMoEBuffer {
            l1_topk_weights_buffer,
            l2_token_buffer,
            l2_sf_buffer,
-           combine_token_buffer,
-           combine_norm_buffer;
+           combine_token_buffer;
 
     CUTLASS_HOST_DEVICE
     MegaMoEBuffer(void* base,
@@ -383,34 +378,24 @@ struct MegaMoEBuffer {
                   const uint32_t& num_ring_tokens,
                   const uint32_t& num_sf_ring_tokens,
                   const bool& with_sf,
-                  const uint32_t& num_shared_experts = 0,
-                  const uint32_t& num_mma_elem_bits_opt = 0,
-                  const uint32_t& sf_gran_k = 32,
-                  const uint32_t& shared_num_mma_elem_bits_opt = 0) {
+                  const uint32_t& num_shared_experts = 0) {
         // Workspace
         workspace = Workspace(base, num_ranks, num_experts,
                               num_max_tokens_per_rank, num_topk, num_ring_tokens);
 
-        // Layouts
-        // NOTES: element sizes are in bits to support sub-byte packed NVFP4 (4 bits);
-        // `num_mma_elem_bits_opt == 0` keeps the default behavior (FP8 with SF, BF16 without)
-        const uint32_t num_mma_elem_bits = num_mma_elem_bits_opt != 0 ? num_mma_elem_bits_opt : (with_sf ? 8 : 16);
-
         // Shared
-        // NOTES: shared experts may use a different (wider) dtype than routed experts,
-        // e.g. BF16 shared experts inside the NVFP4 kernel; 16-bit shared experts carry no SF
-        const uint32_t shared_num_mma_elem_bits = shared_num_mma_elem_bits_opt != 0 ? shared_num_mma_elem_bits_opt : num_mma_elem_bits;
-        const bool shared_with_sf = with_sf and shared_num_mma_elem_bits < 16;
         const auto shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
-        const auto num_max_shared_sf_tokens = shared_with_sf ? get_num_max_shared_sf_tokens(num_max_tokens_per_rank) : 0u;
+        const auto num_max_shared_sf_tokens = with_sf ? get_num_max_shared_sf_tokens(num_max_tokens_per_rank) : 0u;
 
-        const auto input_token_layout = layout::inference::Data(hidden * num_mma_elem_bits / 8);
+        // Layouts
+        const uint32_t num_mma_elem_bytes = with_sf ? 1 : 2;
+        const auto input_token_layout = layout::inference::Data(hidden * num_mma_elem_bytes);
         const auto bf16_token_layout = layout::inference::Data(hidden * 2);
-        const auto intermediate_token_layout = layout::inference::Data(intermediate_hidden * num_mma_elem_bits / 8);
-        const auto shared_intermediate_token_layout = layout::inference::Data(shared_intermediate_hidden * shared_num_mma_elem_bits / 8);
-        const auto input_sf_layout = layout::inference::Data(with_sf ? hidden / sf_gran_k : 0, false);
-        const auto intermediate_sf_layout = layout::inference::Data(with_sf ? intermediate_hidden / sf_gran_k : 0, false);
-        const auto shared_intermediate_sf_layout = layout::inference::Data(shared_with_sf ? shared_intermediate_hidden / sf_gran_k : 0, false);
+        const auto intermediate_token_layout = layout::inference::Data(intermediate_hidden * num_mma_elem_bytes);
+        const auto shared_intermediate_token_layout = layout::inference::Data(shared_intermediate_hidden * num_mma_elem_bytes);
+        const auto input_sf_layout = layout::inference::Data(with_sf ? hidden / 32 : 0, false);
+        const auto intermediate_sf_layout = layout::inference::Data(with_sf ? intermediate_hidden / 32 : 0, false);
+        const auto shared_intermediate_sf_layout = layout::inference::Data(with_sf ? shared_intermediate_hidden / 32 : 0, false);
         const auto input_topk_idx_layout = layout::inference::Data(num_topk * sizeof(int64_t), false);
         const auto input_topk_weights_layout = layout::inference::Data(num_topk * sizeof(float), false);
         const auto l1_topk_weights_layout = layout::inference::Data(sizeof(float), false);
@@ -465,17 +450,11 @@ struct MegaMoEBuffer {
         combine_token_buffer = Buffer(
             bf16_token_layout, num_topk + (num_shared_experts > 0 ? 1u : 0u), num_max_tokens_per_rank,
             with_sf ? l2_sf_buffer.get_end_ptr() : l2_token_buffer.get_end_ptr());
-        // NVFP4/BF16 GEMM2 writes one FP32 squared-norm partial per 128 output
-        // columns, including to a remote source rank. The epilogue grid sync and
-        // the `combine_ready_count` release publish them with the BF16 outputs.
-        combine_norm_buffer = Buffer(
-            layout::inference::Data((num_mma_elem_bits == 4 or num_mma_elem_bits == 16) ? hidden / 128 * sizeof(float) : 0, false),
-            num_topk, num_max_tokens_per_rank, combine_token_buffer.get_end_ptr());
     }
 
     CUTLASS_HOST_DEVICE
     int64_t get_num_bytes() const {
-        return static_cast<uint8_t*>(combine_norm_buffer.get_end_ptr())
+        return static_cast<uint8_t*>(combine_token_buffer.get_end_ptr())
                - reinterpret_cast<uint8_t*>(workspace.signals);
     }
 };

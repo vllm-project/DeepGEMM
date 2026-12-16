@@ -20,6 +20,9 @@ static constexpr int kMaxCandidateBlockM = 240;
 static constexpr int kMinCandidateBlockM = 8;
 static constexpr int kLCMCandidateBlockM = 1920;
 
+// SM90 NVFP4 loads and stores the tokens of a block in TMA boxes of 16 rows, only those holding valid tokens
+static constexpr uint32_t kNumSM90NVFP4TokenGroupRows = 16;
+
 // Pool capacity for shared expert token pool: worst-case total tokens + per-expert BLOCK_M alignment padding, among all possible BLOCK_M
 template <typename T>
 CUTLASS_HOST_DEVICE constexpr T get_num_max_pool_tokens(T num_ranks, T num_max_tokens_per_rank, T num_topk,
@@ -92,10 +95,6 @@ struct alignas(128) MegaMoESignals {
 
     // Shared-expert signals
     uint32_t shared_l2_full_count[kNumMaxSharedL2Blocks];
-
-    // Pull dedup: per source-rank staging slot allocator (used only when the
-    // kernel is built with kEnablePullDedup)
-    alignas(128) uint32_t pull_dedup_staging_counter[kNumMaxRanks];
 };
 DG_STATIC_ASSERT(offsetof(MegaMoESignals, combine_ready_grid_idx) == 128, "Invalid control signal layout");
 
@@ -146,12 +145,6 @@ struct Workspace {
 
         // Combine push source indices (full)
         num_bytes += num_max_pool_tokens * sizeof(TokenSrcMetadata);
-
-        // Pull dedup map: [source rank][source token] -> staging slot + 1 (kEnablePullDedup only)
-        num_bytes += num_ranks * num_max_tokens_per_rank * sizeof(uint32_t);
-
-        // Pull dedup staging-ready flags: [source rank][staging slot]
-        num_bytes += num_ranks * num_max_tokens_per_rank * sizeof(uint32_t);
 
         // Align to TMA descriptor requirements
         num_bytes = math::align<uint64_t>(num_bytes, 16);
@@ -266,27 +259,6 @@ struct Workspace {
         const auto base = reinterpret_cast<TokenSrcMetadata*>(get_src_token_topk_idx_ptr(num_experts_per_rank));
         return base + pool_token_idx;
     }
-
-    // Pull dedup: token -> staging slot map, indexed by [source rank][source token].
-    // Entry values: 0 = unclaimed, otherwise staging slot + 1 (released with the
-    // primary's staging allocation; aliases spin until non-zero).
-    CUTLASS_DEVICE
-    uint32_t* get_pull_dedup_map_ptr(const uint32_t& rank_idx = 0, const uint32_t& token_idx = 0) const {
-        const auto base = reinterpret_cast<uint32_t*>(get_token_src_metadata_ptr(num_max_pool_tokens));
-        return base + rank_idx * num_max_tokens_per_rank + token_idx;
-    }
-
-    CUTLASS_DEVICE
-    uint32_t* get_pull_dedup_staging_ready_ptr(const uint32_t& rank_idx = 0, const uint32_t& slot = 0) const {
-        // Flags region starts right after the dedup map (num_ranks x num_max_tokens entries)
-        const auto base = reinterpret_cast<uint32_t*>(get_pull_dedup_map_ptr(num_ranks, 0));
-        return base + rank_idx * num_max_tokens_per_rank + slot;
-    }
-
-    CUTLASS_DEVICE
-    uint32_t* get_pull_dedup_staging_counter_ptr(const uint32_t& rank_idx = 0) const {
-        return signals->pull_dedup_staging_counter + rank_idx;
-    }
 };
 
 struct Data {
@@ -399,9 +371,10 @@ struct MegaMoEBuffer {
            l2_token_buffer,
            l2_sf_buffer,
            combine_token_buffer,
-           combine_norm_buffer,
-           staging_token_buffer,
-           staging_sf_buffer;
+           combine_norm_buffer;
+
+    // Optional SM90 pull staging, indexed locally by [source rank, source token].
+    Buffer staging_token_buffer, staging_sf_buffer, staging_ready_buffer;
 
     CUTLASS_HOST_DEVICE
     MegaMoEBuffer(void* base,
@@ -417,7 +390,8 @@ struct MegaMoEBuffer {
                   const uint32_t& num_shared_experts = 0,
                   const uint32_t& num_mma_elem_bits_opt = 0,
                   const uint32_t& sf_gran_k = 32,
-                  const uint32_t& shared_num_mma_elem_bits_opt = 0) {
+                  const uint32_t& shared_num_mma_elem_bits_opt = 0,
+                  const bool enable_pull_dedup = false) {
         // Workspace
         workspace = Workspace(base, num_ranks, num_experts,
                               num_max_tokens_per_rank, num_topk, num_ring_tokens);
@@ -503,19 +477,15 @@ struct MegaMoEBuffer {
             layout::Data((num_mma_elem_bits == 4 or num_mma_elem_bits == 16) ? hidden / 128 * sizeof(float) : 0, false),
             num_topk, num_max_tokens_per_rank, combine_token_buffer.get_end_ptr());
 
-        // Pull-dedup staging area: [source rank][slot] token + SF copies produced by
-        // primary pullers for their aliases (kEnablePullDedup only)
-        staging_token_buffer = Buffer(
-            input_token_layout, 1, num_ranks * num_max_tokens_per_rank,
-            combine_norm_buffer.get_end_ptr());
-        staging_sf_buffer = Buffer(
-            input_sf_layout, 1, num_ranks * num_max_tokens_per_rank,
-            staging_token_buffer.get_end_ptr());
+        const auto slots = enable_pull_dedup ? num_max_tokens_per_rank : 0u;
+        staging_token_buffer = Buffer(input_token_layout, num_ranks, slots, combine_norm_buffer.get_end_ptr());
+        staging_sf_buffer = Buffer(input_sf_layout, num_ranks, slots, staging_token_buffer.get_end_ptr());
+        staging_ready_buffer = Buffer(layout::Data(sizeof(uint32_t), false), num_ranks, slots, staging_sf_buffer.get_end_ptr());
     }
 
     CUTLASS_HOST_DEVICE
     int64_t get_num_bytes() const {
-        return static_cast<uint8_t*>(staging_sf_buffer.get_end_ptr())
+        return static_cast<uint8_t*>(staging_ready_buffer.get_end_ptr())
                - reinterpret_cast<uint8_t*>(workspace.signals);
     }
 };
