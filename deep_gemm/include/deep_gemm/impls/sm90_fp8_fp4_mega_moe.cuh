@@ -145,7 +145,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     // slot lives in the per-(source rank, token) map and is looked up at pull time,
     // so the entry's remaining 31 bits hold token_topk_idx
     DG_STATIC_ASSERT(not kEnablePullDedup or
-                     kNumMaxTokensPerRank * kNumTopk <= ((1u << 31) - 1u),
+                     static_cast<uint64_t>(kNumMaxTokensPerRank) * kNumTopk <= ((1ull << 31) - 1ull),
                      "Pull-dedup entry overflows 31 bits");
 
     // Thread indices
