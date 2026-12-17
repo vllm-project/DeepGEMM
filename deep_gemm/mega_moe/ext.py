@@ -235,7 +235,7 @@ def fp8_fp4_mega_moe(
     experts keep the native layout.
 
     ``activation`` is ``swiglu`` (``gate * sigmoid(alpha * gate) * (up + beta)``), ``swiglustep``
-    (SwiGLU with the clamp applied after SiLU, no shared experts) or ``situ`` (SM100 only).
+    (SwiGLU with the clamp applied after SiLU, no shared experts) or ``situ`` (on SM90, FP4 routed weights only).
     The recipe defaults to ``(1, 1, 128)`` on SM90 and ``(1, 1, 32)`` elsewhere. RMSNorm and FP32 ``y`` are SM100-only.
     ``num_tokens_for_block_m`` (default: this rank's tokens) picks BLOCK_M. A rank receives the tokens of every rank, so
     with uneven token counts pass one value on all ranks, e.g. the mean tokens per rank, and lay out the FP8 shared

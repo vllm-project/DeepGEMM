@@ -55,8 +55,8 @@ Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 | `scheduler/mega_moe/decode_shaped.cuh` | `DecodeShapedMegaMoEScheduler`: upstream's scheduler with the NVFP4 kernel's decode-shaped L1 rule (small tiles without ring reuse claim every L1 task before L2 tasks) |
 | `epilogue/post_expert_norm.cuh` | Shared partial reduction and RMS-scale calculation. BF16 and NVFP4 square `x * gamma`. The FP8/FP4 extension squares the unscaled output and uses a per-expert gain |
 | `layout/trtllm_weights.cuh`, `csrc/jit_kernels/impls/trtllm_weights.hpp`, `deep_gemm/mega_moe/trtllm.py` | The TRT-LLM MoE weight layouts, shared by the BF16, NVFP4 and FP8/FP4 fork kernels: B-tile (and NVFP4 scale) loads that undo TRT's row shuffles, the `[up; gate]` order, and the L1 output channel mapping; the host tensor maps; `weight_layout` validation |
-| `impls/sm90_fp8_fp4_mega_moe.cuh`, `layout/mega_moe.cuh`, `scheduler/mega_moe.cuh`, `csrc/jit_kernels/impls/sm90_fp8_fp4_mega_moe.hpp` | The SM90 kernel on the layout from before upstream's inference rework, frozen (kept byte-identical) |
-| `csrc/jit_kernels/heuristics/mega_moe_sm90.hpp`, `csrc/apis/sm90_mega_moe.hpp`, `deep_gemm/mega_moe/sm90.py` | SM90 heuristics, sizing, slicing and launch (ops `*_sm90_mega_moe`), and the SM90 weight transforms. `apis/sm90_mega_moe.hpp` includes the heuristics before the frozen launcher, which expects them |
+| `impls/sm90_fp8_fp4_mega_moe.cuh`, `layout/mega_moe.cuh`, `scheduler/mega_moe.cuh`, `csrc/jit_kernels/impls/sm90_fp8_fp4_mega_moe.hpp` | The SM90 kernel on the layout from before upstream's inference rework, with a compile-time SiTU epilogue for FP4 routed experts |
+| `csrc/jit_kernels/heuristics/mega_moe_sm90.hpp`, `csrc/apis/sm90_mega_moe.hpp`, `deep_gemm/mega_moe/sm90.py` | SM90 heuristics, sizing, slicing and launch (ops `*_sm90_mega_moe`), and the SM90 weight transforms. `apis/sm90_mega_moe.hpp` includes the heuristics before the SM90 launcher, which expects them |
 | `deep_gemm/mega/__init__.py`, `deep_gemm/mega/nvfp4.py` | The pre-`mega_moe` package names, re-exporting the legacy names |
 | `deep_gemm/mega_moe/ext.py`, the Mega MoE part of `deep_gemm/_C.py` | The legacy names and their dispatch (below) |
 | `tests/test_mega_moe_ext.py` | The legacy names against a PyTorch reference, including the fork FP8/FP4 and BF16 extensions |
@@ -93,7 +93,7 @@ buffers of different kernels can alias one allocation (`base=`) when they run on
    BF16 kernel, `sm100_fp8_fp4_mega_moe_ext` follows upstream's FP8/FP4 kernel,
    `sm100_nvfp4_mega_moe` follows its protocol, and `DecodeShapedMegaMoEScheduler`
    re-implements upstream's `get_next_task()` and `mainloop()`.
-3. Keep the SM90 files byte-identical.
+3. Preserve the fork-only SM90 kernel and its pre-inference layout when syncing SM100 files.
 4. Run `tests/test_mega_moe_inference.py`, `tests/test_mega_moe_ext.py`, `tests/test_nvfp4_mega_moe.py`, and the
    perf comparison against the previous `dev`.
 

@@ -223,8 +223,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     assert not is_fp8_ext or (arch_major == 10 and not is_bf16xbf16)
     assert not shared_bf16 or (is_relu2 and num_shared_experts > 0)
     assert args.activation != 'situ' or not is_bf16xbf16, 'SiTU requires FP8/FP4 Mega MoE'
-    assert arch_major != 9 or not (is_bf16xbf16 or args.activation == 'situ' or args.rms_norm or fp32_output), \
-        'BF16, SiTU, RMSNorm and FP32 output are SM100-only'
+    assert arch_major != 9 or not (is_bf16xbf16 or args.rms_norm or fp32_output), \
+        'BF16, RMSNorm and FP32 output are SM100-only'
 
     # SM90 quantizes activations per 128 channels with FP32 scales, and gives FP8 x FP8 weights FP32 128x128 block scales
     gran_k = 128 if arch_major == 9 else 32
@@ -608,8 +608,15 @@ if __name__ == '__main__':
     # Test settings
     parser.add_argument('--num-correctness-tests', type=int, default=None, help='Pressure test')
     parser.add_argument('--local-rank-idx', type=int, default=None, help='Run as single process with this local rank')
+    parser.add_argument('--kimi-situ', action='store_true',
+                        help='Exercise Kimi latent routed experts with 112 local experts per rank (default EP8)')
     args = parser.parse_args()
-    if args.activation == 'relu2':
+    if args.kimi_situ:
+        args.activation, args.activation_alpha, args.activation_beta = 'situ', 4.0, 25.0
+        args.hidden, args.intermediate_hidden = 3584, 3072
+        args.num_topk, args.num_experts, args.num_shared_experts = 16, 112 * args.num_processes, 0
+        args.num_max_tokens_per_rank, args.num_tokens, args.fast_math = 1000, 1000, 1
+    if args.activation in ('situ', 'relu2'):
         args.activation_clamp = None
 
     if args.local_rank_idx is not None:

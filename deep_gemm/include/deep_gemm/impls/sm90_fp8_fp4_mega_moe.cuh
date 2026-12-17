@@ -197,7 +197,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                                                 (kPingPong ? BLOCK_M <= 32 : BLOCK_M <= 64 and BLOCK_N == 192)), "Invalid number of math threads");
     DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
     DG_STATIC_ASSERT(not kRoutedNVFP4 or (not kRoutedFP8 and not kHasShared), "NVFP4 routed weights have no FP8 or shared expert variant");
-    DG_STATIC_ASSERT(kActivation == MegaMoEActivation::kSwiGLU or kRoutedNVFP4, "SiTU needs NVFP4 routed weights");
+    DG_STATIC_ASSERT(kActivation == MegaMoEActivation::kSwiGLU or not kRoutedFP8, "SiTU needs packed FP4 routed weights");
     DG_STATIC_ASSERT(kActivation == MegaMoEActivation::kSwiGLU or (kActivationClamp == cute::numeric_limits<float>::infinity() and not kClampAfterSilu),
                      "SiTU does not support activation clamping");
 
