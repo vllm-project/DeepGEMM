@@ -151,6 +151,51 @@ def test_sm120_contiguous_grouped_output_row_stride() -> None:
 
 
 @test_filter(lambda: get_arch_major() == 12)
+def test_sm120_grouped_fp8_fp4_skip_padding_replay() -> None:
+    # More than 32 empty tile heads exercise multiple backward ballots.
+    block, n, k = 128, 256, 512
+    m = 36 * block
+    old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    try:
+        deep_gemm.set_mk_alignment_for_contiguous_layout(block)
+        quant = _constant_fp8_fp4_with_unit_scales
+        a = quant((m, k))
+        b = quant((2, n, k), fp4=True)
+        b[0][1].fill_(0x44)  # Group 0 has unit weights, group 1 has weight 2.
+        ids = torch.full((m,), -1, device='cuda', dtype=torch.int32)
+        output = torch.empty((m, n), device='cuda', dtype=torch.bfloat16)
+
+        def run(out, **kwargs):
+            out.fill_(-7)
+            deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(a, b, out, ids, recipe=(1, 1, 128), **kwargs)
+
+        run(output, ensure_zero_padding=False)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run(output, ensure_zero_padding=False)
+        reference = torch.empty_like(output)
+        explicit_true = torch.empty_like(output)
+        for counts in ((1, 0), (64, 65), (65, 128), (0, 0), (1, 0)):
+            ids.fill_(-1)
+            ids[:counts[0]].fill_(0)
+            ids[m - block:m - block + counts[1]].fill_(1)
+            graph.replay()
+            run(reference)
+            run(explicit_true, ensure_zero_padding=True)
+            assert torch.equal(explicit_true, reference)
+            live = ids >= 0
+            assert torch.equal(output[live], reference[live])
+            assert torch.all(output[live] == ((ids[live] + 1) * k)[:, None])
+            # A sparse tile with an empty midpoint uses the per-row store.
+            for tile, count in ((0, counts[0]), (m - block, counts[1])):
+                if count <= block // 2:
+                    assert torch.all(output[tile + count:tile + block] == -7)
+            assert torch.all(output[block:-block] == -7)
+    finally:
+        deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+
+
+@test_filter(lambda: get_arch_major() == 12)
 def test_sm120_kgroup_nt_tn_layouts_and_accumulation() -> None:
     old_sms = deep_gemm.get_num_sms()
     old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
@@ -401,6 +446,7 @@ if __name__ == '__main__':
     test_sm120_odd_n_bf16_output_and_accumulation()
     test_sm120_batched_strided_output_and_accumulation()
     test_sm120_contiguous_grouped_output_row_stride()
+    test_sm120_grouped_fp8_fp4_skip_padding_replay()
     test_sm120_kgroup_nt_tn_layouts_and_accumulation()
     test_sm120_asymmetric_scale_recipe_swap()
     test_sm120_scale_dtype_validation()

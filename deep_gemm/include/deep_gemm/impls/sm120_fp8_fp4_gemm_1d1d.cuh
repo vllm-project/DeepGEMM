@@ -45,7 +45,8 @@ template <uint32_t SHAPE_M, uint32_t SHAPE_N, uint32_t SHAPE_K,
           bool kKGroupedConstantStride = false,
           uint32_t kEpiSubM = BLOCK_M,
           uint32_t kSplitKFactor = 1,
-          uint32_t kKAlignment = 128>
+          uint32_t kKAlignment = 128,
+          bool kSkipPadding = false>
 CUTLASS_GLOBAL __launch_bounds__(kNumTMAThreads + kNumMathThreads, 1) void
 sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
                              __nv_fp8_e4m3* gmem_a_ptr, __nv_fp8_e4m3* gmem_b_ptr,
@@ -211,11 +212,31 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
     cudaGridDependencySynchronize();
 
     // Persistent scheduler
+    static_assert(!kSkipPadding || (kBIsFP4 && kGemmType == GemmType::MGroupedContiguous));
+    uint32_t scheduled_m = shape_m;
+    if constexpr (kSkipPadding) {
+        // An active tile starts with a valid expert ID. Scan tile heads backwards
+        // in warp-sized batches, leaving interior holes to the regular scheduler.
+        uint32_t blocks = math::ceil_div(shape_m, BLOCK_M);
+        if (blocks && __ldg(grouped_layout + static_cast<uint64_t>(blocks - 1) * BLOCK_M) < 0) {
+            while (blocks) {
+                const bool live = lane_idx < blocks &&
+                    __ldg(grouped_layout + static_cast<uint64_t>(blocks - 1 - lane_idx) * BLOCK_M) >= 0;
+                const uint32_t mask = __ballot_sync(0xffffffff, live);
+                if (mask) {
+                    blocks -= __ffs(mask) - 1;
+                    break;
+                }
+                blocks = blocks > 32 ? blocks - 32 : 0;
+            }
+            scheduled_m = blocks * BLOCK_M;
+        }
+    }
     uint32_t m_block_idx, n_block_idx;
     static constexpr uint32_t kSFKAlignment = (kGranKA > kGranKB ? kGranKA : kGranKB) * 4;
     auto scheduler = sched_sm120::Scheduler<kGemmType, BLOCK_M, BLOCK_N, kNumGroups, 1, false, kNumSMs,
         false, kKAlignment, kSFKAlignment, sched_sm120::get_num_1d_blocks_per_group<kGemmType, BLOCK_M, BLOCK_N, kNumSMs, false>(), kSplitKFactor>(
-        shape_m, shape_n, shape_k, grouped_layout);
+        scheduled_m, shape_n, shape_k, grouped_layout);
     const auto get_pipeline = [=](const uint32_t& iter_idx) -> cute::tuple<uint32_t, uint32_t> {
         return {iter_idx % kNumStages, (iter_idx / kNumStages) & 1};
     };
@@ -393,7 +414,24 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
                 "SF-major loop requires matching A/B SF tile sizes");
             static constexpr uint32_t kSFTileKBlocks = kUseSFMajorLoop ? kNumSFAStagesPerLoad : 1;
 
-            if constexpr (kUseSFMajorLoop) {
+            bool run_warp_math = true;
+            if constexpr (kSkipPadding) {
+                bool owns_live_row = false;
+                for (uint32_t offset = lane_idx; offset < kMTilesPerWarp * MMA_M; offset += 32) {
+                    const uint32_t row = m_block_idx * BLOCK_M + m_tile_base * MMA_M + offset;
+                    owns_live_row |= row < shape_m && __ldg(grouped_layout + row) >= 0;
+                }
+                run_warp_math = __any_sync(0xffffffff, owns_live_row);
+            }
+            if (!run_warp_math) {
+                // The producer still loads each K stage and expects one arrival per consumer warp.
+                for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+                    CUTE_TIE_DECL(get_pipeline(iter_idx++), stage, phase);
+                    full_barriers[stage]->wait(phase);
+                    if (lane_idx == 0)
+                        empty_barriers[stage]->arrive();
+                }
+            } else if constexpr (kUseSFMajorLoop) {
             // SF-MAJOR PATH: gran_k >= BLOCK_K
             // Load SF packed int32 into registers once per kSFTileKBlocks K-blocks,
             // extract bytes with compile-time index via cute::for_each.
@@ -1383,9 +1421,17 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
                 return idx;
             };
 
+            bool direct_store = !kUseTMAStoreEpilogue;
+            if constexpr (kSkipPadding && kUseTMAStoreEpilogue) {
+                // This probe selects a store method. The direct path checks each row.
+                const uint32_t mid = m_block_idx * BLOCK_M + BLOCK_M / 2;
+                direct_store = mid >= shape_m || __ldg(grouped_layout + mid) < 0;
+            }
             if constexpr (kUseTMAStoreEpilogue) {
                 #pragma unroll
                 for (uint32_t ms = 0; ms < kNumEpiMSubs; ++ms) {
+                    if (direct_store)
+                        break;
                     const uint32_t epi_m_start = ms * kEpiSubM;
 
                     if (math_warp_idx == 0 and lane_idx == 0)
@@ -1477,7 +1523,8 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
                         cute::tma_store_arrive();
                     }
                 } // ms loop
-            } else {
+            }
+            if (direct_store) {
                 auto store_pair = [&](cd_dtype_t* ptr, float a, float b) {
                     if constexpr (cute::is_same_v<cd_dtype_t, float>) {
                         *reinterpret_cast<float2*>(ptr) = make_float2(a, b);

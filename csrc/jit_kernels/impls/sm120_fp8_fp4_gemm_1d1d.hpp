@@ -48,6 +48,7 @@ public:
         CUtensorMap tensor_map_sfa;
         CUtensorMap tensor_map_sfb;
         CUtensorMap tensor_map_cd;
+        bool skip_padding = false;
     };
 
     static void compile_and_launch(const std::string& tag, const Args& args) {
@@ -79,6 +80,8 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
+        {},
+        128, // kKAlignment
         {}
     >);
 }};
@@ -103,7 +106,8 @@ static void __instantiate_kernel() {{
         (args.gemm_desc.major_b == cute::UMMA::Major::K) ? "true" : "false",
         args.k_grouped_constant_stride ? "true" : "false",
         args.gemm_config.storage_config.store_block_m,
-        args.gemm_config.split_k_factor));
+        args.gemm_config.split_k_factor,
+        args.skip_padding ? "true" : "false"));
 
         // Launch
         // NOTES: `epilogue_type_t` is instantiated stateless (it adds no members over
@@ -446,7 +450,8 @@ static void sm120_m_grouped_fp8_fp4_gemm_contiguous_1d1d(const torch::stable::Te
                                                          const cute::UMMA::Major& major_a, const cute::UMMA::Major& major_b,
                                                          const std::string& compiled_dims,
                                                          const bool& use_psum_layout,
-                                                         const std::optional<int>& expected_m_for_psum_layout) {
+                                                         const std::optional<int>& expected_m_for_psum_layout,
+                                                         const bool ensure_zero_padding) {
     DG_HOST_ASSERT(major_a == cute::UMMA::Major::K and major_b == cute::UMMA::Major::K);
 
     const auto gemm_type = use_psum_layout ?
@@ -533,6 +538,7 @@ static void sm120_m_grouped_fp8_fp4_gemm_contiguous_1d1d(const torch::stable::Te
         .tensor_map_sfa = tensor_map_sfa,
         .tensor_map_sfb = tensor_map_sfb,
         .tensor_map_cd = tensor_map_cd,
+        .skip_padding = !ensure_zero_padding && b_is_fp4 && !use_psum_layout,
     });
 }
 
