@@ -16,3 +16,4 @@ from ..mega_moe.sm90 import (
 )
 from ..mega_moe.inference import _interleave_weights
 from ..mega_moe.utils import _transpose_sf_for_utccp
+from .nvfp4_sm90 import bf16_nvfp4_mega_moe, transform_nvfp4_weights_for_sm90_mega_moe

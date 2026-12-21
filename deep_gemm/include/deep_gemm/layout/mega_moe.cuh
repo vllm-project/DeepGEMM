@@ -20,6 +20,9 @@ static constexpr int kMaxCandidateBlockM = 240;
 static constexpr int kMinCandidateBlockM = 8;
 static constexpr int kLCMCandidateBlockM = 1920;
 
+// SM90 NVFP4 loads and stores the tokens of a block in TMA boxes of 16 rows, only those holding valid tokens
+static constexpr uint32_t kNumSM90NVFP4TokenGroupRows = 16;
+
 // Pool capacity for shared expert token pool: worst-case total tokens + per-expert BLOCK_M alignment padding, among all possible BLOCK_M
 template <typename T>
 CUTLASS_HOST_DEVICE constexpr T get_num_max_pool_tokens(T num_ranks, T num_max_tokens_per_rank, T num_topk,
@@ -376,6 +379,7 @@ struct MegaMoEBuffer {
                   const uint32_t& num_sf_ring_tokens,
                   const bool& with_sf,
                   const uint32_t& num_shared_experts = 0,
+                  const bool& with_post_expert_norm = false,
                   const uint32_t& num_mma_elem_bits_opt = 0,
                   const uint32_t& sf_gran_k = 32,
                   const uint32_t& shared_num_mma_elem_bits_opt = 0) {
@@ -457,11 +461,11 @@ struct MegaMoEBuffer {
         combine_token_buffer = Buffer(
             bf16_token_layout, num_topk + (num_shared_experts > 0 ? 1u : 0u), num_max_tokens_per_rank,
             with_sf ? l2_sf_buffer.get_end_ptr() : l2_token_buffer.get_end_ptr());
-        // NVFP4/BF16 GEMM2 writes one FP32 squared-norm partial per 128 output
+        // With the post-expert norm, GEMM2 writes one FP32 squared-norm partial per 128 output
         // columns. The existing before-combine barrier publishes these along
         // with the BF16 outputs, including writes to a remote source rank.
         combine_norm_buffer = Buffer(
-            layout::Data((num_mma_elem_bits == 4 or num_mma_elem_bits == 16) ? hidden / 128 * sizeof(float) : 0, false),
+            layout::Data(with_post_expert_norm ? hidden / 128 * sizeof(float) : 0, false),
             num_topk, num_max_tokens_per_rank, combine_token_buffer.get_end_ptr());
     }
 

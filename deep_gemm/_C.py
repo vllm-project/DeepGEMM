@@ -534,14 +534,14 @@ def fp8_fp4_mega_moe_ext(
         num_tokens_for_block_m)
 
 
-# Fork: the SM90 kernel on its frozen layout (see `AI/mega-moe-fork.md`)
+# SM90 uses its own buffer layout (see `AI/mega-moe-fork.md`).
 def get_symm_buffer_size_for_sm90_mega_moe(
     num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
-    mma_type, activation, num_shared_experts=0,
+    mma_type, activation, num_shared_experts=0, with_post_expert_norm=False,
 ):
     num_bytes, layout_info = _torch_ops.get_symm_buffer_size_for_sm90_mega_moe(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
-        mma_type, activation, num_shared_experts,
+        mma_type, activation, num_shared_experts, with_post_expert_norm,
     )
     return num_bytes, _make_slicer(_torch_ops._slice_symm_buffer_for_sm90_mega_moe, layout_info)
 
@@ -566,6 +566,8 @@ def sm90_fp8_fp4_mega_moe(
     activation_alpha=1.0,
     activation_beta=0.0,
     num_tokens_for_block_m=None,
+    post_expert_norm_scales=None,
+    post_expert_norm_eps=0.0,
 ):
     return _torch_ops.sm90_fp8_fp4_mega_moe(
         y,
@@ -591,6 +593,8 @@ def sm90_fp8_fp4_mega_moe(
         activation_alpha,
         activation_beta,
         num_tokens_for_block_m,
+        post_expert_norm_scales,
+        post_expert_norm_eps,
     )
 
 
@@ -710,6 +714,46 @@ def fp8_fp4_mega_moe(
         return sm90_fp8_fp4_mega_moe(*args, activation_alpha, activation_beta, num_tokens_for_block_m)
     return fp8_fp4_mega_moe_inference(*args, activation_alpha=activation_alpha, activation_beta=activation_beta,
                                       num_tokens_for_block_m=num_tokens_for_block_m)
+
+
+def bf16_nvfp4_mega_moe(
+    y,
+    l1_weights_tuple,
+    l2_weights_tuple,
+    l1_global_scales,
+    l2_global_scales,
+    cumulative_local_expert_recv_stats,
+    sym_buffer,
+    sym_buffer_ptrs,
+    rank_idx,
+    num_max_tokens_per_rank,
+    num_experts,
+    num_topk,
+    activation,
+    activation_alpha,
+    activation_beta,
+    num_tokens_for_block_m=None,
+):
+    return _torch_ops.bf16_nvfp4_mega_moe(
+        y,
+        l1_weights_tuple[0],
+        l1_weights_tuple[1],
+        l2_weights_tuple[0],
+        l2_weights_tuple[1],
+        l1_global_scales,
+        l2_global_scales,
+        cumulative_local_expert_recv_stats,
+        sym_buffer,
+        sym_buffer_ptrs,
+        rank_idx,
+        num_max_tokens_per_rank,
+        num_experts,
+        num_topk,
+        activation,
+        activation_alpha,
+        activation_beta,
+        num_tokens_for_block_m,
+    )
 
 
 def bf16_mega_moe(
@@ -1199,6 +1243,7 @@ _PUBLIC_API = [
     'bf16_mega_moe_ext', 'get_symm_buffer_ext_bytes_for_bf16_mega_moe',
     'get_symm_buffer_size_for_sm90_mega_moe', 'sm90_fp8_fp4_mega_moe',
     'fp4_fp4_mega_moe', 'fp4_fp4_mega_moe_trtllm',
+    'bf16_nvfp4_mega_moe',
     'get_token_alignment_for_nvfp4_mega_moe',
     'get_block_m_for_nvfp4_mega_moe',
     'get_symm_buffer_size_for_nvfp4_mega_moe',
