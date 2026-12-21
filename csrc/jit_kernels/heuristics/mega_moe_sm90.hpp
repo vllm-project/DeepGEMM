@@ -32,7 +32,7 @@ struct MegaMoEConfig {
     int load_block_m, load_block_n;
     int store_block_m_l1, store_block_m_l2;
 
-    // SF block sizes (UTCCP 128-aligned)
+    // SF block sizes: contiguous activation rows on SM90, UTCCP-aligned otherwise
     int sf_block_m, sf_block_n;
 
     // Ring capacity and SF ring token count
@@ -286,9 +286,10 @@ static std::pair<int, int> get_sm90_pipeline_config_for_mega_moe(
     // and the full/empty barriers; NVFP4 weights have 2 SF words (8 E4M3 scales) per row and K block
     const int smem_a_size_per_stage = block_m * block_k * (routed_nvfp4 ? static_cast<int>(sizeof(nv_bfloat16)) : 1);
     const int smem_b_size_per_stage = block_n * block_k / (with_shared or routed_fp8 ? 1 : 2);
+    const int smem_sfa_size_per_stage = align(sf_block_m, 32);
     const int smem_sfb_size_per_stage = routed_fp8 ? static_cast<int>(layout::kNumBlockSFStageWords) : routed_nvfp4 ? 2 * block_n : sf_block_n;
     const int smem_size_per_stage = smem_a_size_per_stage + smem_b_size_per_stage +
-        (sf_block_m + smem_sfb_size_per_stage) * static_cast<int>(sizeof(uint32_t)) + 2 * 8;
+        (smem_sfa_size_per_stage + smem_sfb_size_per_stage) * static_cast<int>(sizeof(uint32_t)) + 2 * 8;
     const int smem_fixed = smem_expert_count_size + smem_send_buffers_size + smem_cd + smem_amax + smem_task_info + smem_barriers;
 
     // Select maximum number of stages, with 3 pipelines a multiple of 3 so that their rings are equal
@@ -333,7 +334,8 @@ static MegaMoEConfig get_mega_moe_config(
     const int load_block_m = is_sm90 ? (routed_nvfp4 ? std::min(block_m, static_cast<int>(layout::kNumSM90NVFP4TokenGroupRows)) : block_m) : block_m / 2;
     const int load_block_n = block_n;
     const auto [sf_block_m, sf_block_n] = is_mma_with_sf(mma_kind) ?
-        SM100ArchSpec::get_sf_uttcp_aligned_block_sizes(block_m, block_n, mma_kind) : std::pair(0, 0);
+        (is_sm90 ? std::pair(block_m, block_n) :
+         SM100ArchSpec::get_sf_uttcp_aligned_block_sizes(block_m, block_n, mma_kind)) : std::pair(0, 0);
     // NOTES: FP8 activations, FP8 weights, and FP4 weights (unpacked to 8-bit in smem,
     // or kept packed for NVFP4) all use 128B swizzle
     // SM90 keeps FP4 weights packed in smem, 64 bytes per 128-element row

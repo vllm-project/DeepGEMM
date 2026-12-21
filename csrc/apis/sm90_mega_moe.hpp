@@ -75,7 +75,7 @@ static SymmBufferLayoutInfo build_sm90_symm_buffer_layout(
 
     // Ring capacity: worst-case live pool blocks over all candidate BLOCK_M; mirrors the kernel assert.
     // TODO: we temporarily assume the SM count is consistent with the runtime value
-    int num_ring_tokens = 0, num_sf_ring_tokens = 0;
+    int num_ring_tokens = 0;
     const auto num_sms = get_num_sms_for_mega_moe();
     for (const auto& block_m: layout::kCandidateBlockM) {
         const auto num_pool_blocks = ceil_div(num_max_routed_tokens, block_m) + num_experts_per_rank;
@@ -88,10 +88,7 @@ static SymmBufferLayoutInfo build_sm90_symm_buffer_layout(
         num_ring_tokens = std::max(num_ring_tokens, num_live_pool_blocks * block_m);
     }
     num_ring_tokens = math::align(num_ring_tokens, layout::kLCMCandidateBlockM);
-    if (with_sf) {
-        for (auto block_m: layout::kCandidateBlockM)
-            num_sf_ring_tokens = std::max(num_sf_ring_tokens, layout::get_num_sf_ring_tokens(num_ring_tokens, block_m));
-    }
+    const int num_sf_ring_tokens = with_sf ? num_ring_tokens : 0;
 
     // All buffers
     const auto mega_buffer = layout::MegaMoEBuffer(

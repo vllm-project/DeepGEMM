@@ -257,8 +257,9 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     // SF configs
     // One MN-major SF word per 128 K: an FP32 activation scale, or packed routed weight exponents
     DG_STATIC_ASSERT(BLOCK_K == 128, "Only one activation SF per K block is supported");
-    DG_STATIC_ASSERT(SF_BLOCK_M == (kRoutedNVFP4 ? 0u : math::constexpr_align(BLOCK_M, 128u)), "Invalid SF_BLOCK_M");
-    const auto transform_sf_token_idx = [](const uint32_t& idx) {
+    DG_STATIC_ASSERT(SF_BLOCK_M == (kRoutedNVFP4 ? 0u : BLOCK_M), "Invalid SF_BLOCK_M");
+    DG_STATIC_ASSERT(kNumSFRingTokens == (kRoutedNVFP4 ? 0u : kNumRingTokens), "Invalid activation SF ring capacity");
+    const auto transform_weight_sf_idx = [](const uint32_t& idx) {
         return (idx % 32) * 4 + idx / 32;
     };
 
@@ -338,7 +339,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         } smem_d[kNumPipelines];
         alignas(kSharedMemoryAlignment) a_dtype_t smem_a[kNumStages][BLOCK_M * BLOCK_K];
         alignas(kSharedMemoryAlignment) uint8_t smem_b[kNumStages][BLOCK_N * (kHasShared or kRoutedFP8 ? kNumSharedWeightBytesPerRow : kNumWeightBytesPerRow)];
-        uint32_t smem_sfa[kNumStages][SF_BLOCK_M];
+        alignas(128) uint32_t smem_sfa[kNumStages][math::constexpr_align(SF_BLOCK_M, 32u)];
         uint32_t smem_sfb[kNumStages][kRoutedFP8 ? layout::kNumBlockSFStageWords : kNumSFBWordsPerRow * BLOCK_N];
         float4 amax_reduction[kNumMathWarps][BLOCK_M / 4];
         float4 peer_amax[kNumPipelines][kNumAmaxSlots][BLOCK_M / 4];
@@ -792,8 +793,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 buffer.input_sf_buffer.get_data_buffer(src_token_idx).get_base_ptr<uint32_t>(),
                 current_rank_in_expert_idx);
             const auto local_sf_ptr = buffer.l1_sf_buffer.get_base_ptr<uint32_t>();
-            const auto sf_ring_token_idx = ring_block_idx * SF_BLOCK_M +
-                transform_sf_token_idx(token_idx_in_block);
+            const auto sf_ring_token_idx = ring_block_idx * SF_BLOCK_M + token_idx_in_block;
             #pragma unroll
             for (uint32_t i = 0; i < math::constexpr_ceil_div(kNumSFUint32, 32u); ++ i) {
                 const uint32_t j = i * 32 + lane_idx;
@@ -961,7 +961,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         }
                     }
                     shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(
-                        num_a_bytes + sizeof(SharedStorage::smem_sfa[0]) + (kPingPong ? load_weights(task_info, k_block_idx) : 0));
+                        num_a_bytes + SF_BLOCK_M * sizeof(uint32_t) + (kPingPong ? load_weights(task_info, k_block_idx) : 0));
                 }
                 __syncwarp();
             }
@@ -1027,14 +1027,14 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         // With `kRoutedNVFP4`, the 4 SF words of rows `row_idx` and `row_idx + 8`, one per code word
         const uint32_t sfb_smem_addr = pin(kRoutedNVFP4 ?
             static_cast<uint32_t>(__cvta_generic_to_shared(shared_storage.smem_sfb[0])) + sm90_nvfp4::get_sf_smem_offset(row_idx) :
-            static_cast<uint32_t>(__cvta_generic_to_shared(shared_storage.smem_sfb[0] + transform_sf_token_idx(row_idx))));
+            static_cast<uint32_t>(__cvta_generic_to_shared(shared_storage.smem_sfb[0] + transform_weight_sf_idx(row_idx))));
         constexpr uint32_t kNumTileWeightBytes = WGMMA::M * kNumWeightBytesPerRow;
         constexpr uint32_t kNumTileSFBWords = WGMMA::M / 32;
 
         // With tokens on M, the first of the 2 tokens of this thread (the second is 8 rows further) and its stage 0 SF address
         const uint32_t token_idx = math_wg_idx * WGMMA::M + warp_idx_in_wg * 16 + lane_idx / 4;
         const uint32_t sfa_smem_addr = kTokensOnM ? pin(static_cast<uint32_t>(__cvta_generic_to_shared(
-            shared_storage.smem_sfa[0] + transform_sf_token_idx(token_idx)))) : 0u;
+            shared_storage.smem_sfa[0] + token_idx))) : 0u;
 
         // Token and shared expert weight descriptors
         auto b_desc = mma::sm90::make_smem_desc(shared_storage.smem_a[0] + (kTokensOnM ? math_wg_idx * WGMMA::M * BLOCK_K : 0u),
@@ -1087,8 +1087,8 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         #pragma unroll
                         for (uint32_t i = 0; i < NWGMMA::kNumAccum / 4; ++ i) {
                             if (t == 0) {
-                                const auto sfa_ptr = shared_storage.smem_sfa[stage_idx] + transform_sf_token_idx(i * 8 + quad_idx * 2);
-                                token_scales[i] = {__uint_as_float(ptx::ld_shared(sfa_ptr)), __uint_as_float(ptx::ld_shared(sfa_ptr + 4))};
+                                const auto sfa_ptr = shared_storage.smem_sfa[stage_idx] + i * 8 + quad_idx * 2;
+                                token_scales[i] = {__uint_as_float(ptx::ld_shared(sfa_ptr)), __uint_as_float(ptx::ld_shared(sfa_ptr + 1))};
                             }
                             #pragma unroll
                             for (uint32_t j = 0; j < 4; ++ j) {
@@ -1139,10 +1139,10 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         }
                         ptx::warpgroup_commit_batch();
 
-                        // NOTES: tokens `i` and `i + 8` are 32 SF words apart, see `transform_sf_token_idx`
+                        // NOTES: tokens `i` and `i + 8` are 8 SF words apart
                         const uint32_t sfa_stage_addr = sfa_smem_addr + stage_idx * static_cast<uint32_t>(sizeof(SharedStorage::smem_sfa[0]));
                         const float token_scales[2] = {__uint_as_float(ptx::ld_shared_u32(sfa_stage_addr)),
-                                                       __uint_as_float(ptx::ld_shared_u32(sfa_stage_addr + 32 * static_cast<uint32_t>(sizeof(uint32_t))))};
+                                                       __uint_as_float(ptx::ld_shared_u32(sfa_stage_addr + 8 * static_cast<uint32_t>(sizeof(uint32_t))))};
                         const float scales[2][2] = {{weight_scales[0] * token_scales[0], weight_scales[1] * token_scales[0]},
                                                     {weight_scales[0] * token_scales[1], weight_scales[1] * token_scales[1]}};
                         const uint32_t next_stage_idx = (stage_idx + 1) % kNumStages;
@@ -1572,7 +1572,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         const auto sf_ptr = is_shared ?
                             buffer.shared_l2_sf_buffer.get_base_ptr<uint32_t>() + task_info.n_cluster_idx * kNumSharedSFTokens :
                             buffer.l2_sf_buffer.get_base_ptr<uint32_t>() + task_info.n_cluster_idx * kNumSFRingTokens;
-                        sf_ptr[block_idx * SF_BLOCK_M + transform_sf_token_idx(token_idx + quad_idx * 8)] = __float_as_uint(quad_idx == 0 ? sf[0] : sf[1]);
+                        sf_ptr[block_idx * SF_BLOCK_M + token_idx + quad_idx * 8] = __float_as_uint(quad_idx == 0 ? sf[0] : sf[1]);
                     }
                     ordered_ptx::fence_view_async_shared();
                     sync_epilogue();
@@ -1717,7 +1717,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         const auto sf_ptr = buffer.l2_sf_buffer.get_base_ptr<uint32_t>() + n_block_idx * kNumSFRingTokens + block_idx * SF_BLOCK_M;
                         #pragma unroll
                         for (uint32_t j = 0; j < 4; ++ j)
-                            sf_ptr[transform_sf_token_idx(epilogue_thread_idx * 4 + j)] = __float_as_uint(sf[j]);
+                            sf_ptr[epilogue_thread_idx * 4 + j] = __float_as_uint(sf[j]);
                     }
                 }
                 sync_epilogue();
@@ -1775,7 +1775,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     const auto sf_ptr = is_shared ?
                         buffer.shared_l2_sf_buffer.get_base_ptr<uint32_t>() + task_info.n_cluster_idx * kNumSharedSFTokens :
                         buffer.l2_sf_buffer.get_base_ptr<uint32_t>() + task_info.n_cluster_idx * kNumSFRingTokens;
-                    sf_ptr[block_idx * SF_BLOCK_M + transform_sf_token_idx(epilogue_thread_idx)] = __float_as_uint(get_sf(get_amax(epilogue_thread_idx)));
+                    sf_ptr[block_idx * SF_BLOCK_M + epilogue_thread_idx] = __float_as_uint(get_sf(get_amax(epilogue_thread_idx)));
                 }
 
                 store_l1_output();
