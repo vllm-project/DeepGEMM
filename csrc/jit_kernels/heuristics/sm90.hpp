@@ -94,6 +94,12 @@ struct SM90ArchSpec {
                         if (block_m > 128 and block_n > 128)
                             continue;
 
+                        // 1D2D with 2 math warpgroups (block_m >= 128, 232
+                        // regs/thread) spills registers when block_n > 160
+                        if (desc.kernel_type == KernelType::Kernel1D2D and
+                            block_m >= 128 and block_n > 160)
+                          continue;
+
                         // Calculate swizzling
                         const auto layout = Layout{0, block_m, block_n, block_k, cluster_m, cluster_n};
                         const auto storage_config = get_storage_config(desc, layout);
