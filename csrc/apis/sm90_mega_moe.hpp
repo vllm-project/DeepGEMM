@@ -230,7 +230,8 @@ static void sm90_fp8_fp4_mega_moe_api(
     const auto num_tokens = static_cast<int>(y.size(0));
     const auto [rm, rn, rk] = recipe;
     DG_HOST_ASSERT(rm == 1 and rn == 1 and rk == 128);
-    DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep" or activation == "relu2");
+    const bool situ = activation == "situ";
+    DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep" or situ or activation == "relu2");
     DG_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == shared_l2_weights_tuple_opt.has_value());
     const bool gated = activation != "relu2";
 
@@ -253,6 +254,10 @@ static void sm90_fp8_fp4_mega_moe_api(
     DG_HOST_ASSERT(is_localized(l1_weights) == is_localized(l2_weights));
     const auto weight_dtype = l1_weights.scalar_type();
     DG_HOST_ASSERT(weight_dtype == torch::headeronly::ScalarType::Float8_e4m3fn or weight_dtype == kPackedFP4);
+    if (situ) {
+        DG_HOST_ASSERT(weight_dtype == kPackedFP4);
+        DG_HOST_ASSERT(activation_alpha > 0 and activation_beta >= 0);
+    }
     DG_HOST_ASSERT(l2_weights.scalar_type() == weight_dtype);
     DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
     DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_);
@@ -337,6 +342,8 @@ static void sm90_fp8_fp4_mega_moe_api(
                 l1_acts, l1_acts_sf, l2_acts, l2_acts_sf] =
         slice_sm90_symm_buffer(sym_buffer, layout_info);
 
+    const auto kernel_activation = not gated ? MegaMoEActivation::kReLU2 :
+                                   situ ? MegaMoEActivation::kSiTU : MegaMoEActivation::kSwiGLU;
     // FP8 shared weights of FP4 kernels need one exponent per SF word, see `requantize_fp8_weights_for_sm90_mega_moe`
     sm90_fp8_fp4_mega_moe(y,
                           l1_acts, l1_acts_sf,
@@ -354,8 +361,9 @@ static void sm90_fp8_fp4_mega_moe_api(
                           num_shared_experts,
                           num_tokens, checked_int(num_tokens_for_block_m.value_or(num_tokens)), num_topk,
                           hidden, intermediate_hidden,
-                          activation_clamp, activation == "swiglustep", activation_alpha, activation_beta, fast_math,
-                          routed_fp8, gated ? MegaMoEActivation::kSwiGLU : MegaMoEActivation::kReLU2,
+                          situ ? std::numeric_limits<float>::infinity() : activation_clamp,
+                          activation == "swiglustep", activation_alpha, activation_beta, fast_math,
+                          routed_fp8, kernel_activation,
                           std::nullopt, post_expert_norm_scales_ptr, post_expert_norm_eps);
 
     // Zero the entire symmetric buffer for debug mode

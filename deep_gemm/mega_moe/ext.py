@@ -237,7 +237,7 @@ def fp8_fp4_mega_moe(
     experts keep the native layout.
 
     ``activation`` is ``swiglu`` (``gate * sigmoid(alpha * gate) * (up + beta)``), ``swiglustep``
-    (SwiGLU with the clamp applied after SiLU, no shared experts), ``relu2`` (non-gated) or ``situ`` (SM100 only).
+    (SwiGLU with the clamp applied after SiLU, no shared experts), ``relu2`` (non-gated) or ``situ`` (on SM90, FP4 routed weights only).
     The recipe defaults to ``(1, 1, 128)`` on SM90 and ``(1, 1, 32)`` elsewhere. Output RMSNorm (``rms_weights``) and
     FP32 ``y`` are SM100-only; per-expert ``post_expert_norm_scales`` is supported on SM100 and on SM90 (FP4 routed
     experts without shared experts, as is SM90 ``relu2``).
