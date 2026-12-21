@@ -7,6 +7,7 @@ namespace deep_gemm {
 enum class MegaMoEActivation : uint32_t {
     kSwiGLU,
     kSiTU,
+    kReLU2,
 };
 
 enum class MmaKind {

@@ -6,7 +6,7 @@
 #include <deep_gemm/common/utils.cuh>
 #include <deep_gemm/ptx/math.cuh>
 
-// Fork-only post-expert norm. All three fork kernels use `reduce_sum_sq` and `get_scale`.
+// Fork-only post-expert norm: shared `gamma` (BF16, NVFP4) or per-expert gain (FP8/FP4); both use `reduce_sum_sq` and `get_scale`.
 //
 // BF16 and NVFP4 use a shared `gamma` inside the RMS and on the reduced output:
 //   y = gamma * sum_k(topk_weight_k * x_k * rsqrt(mean((x_k * gamma) ^ 2) + eps))
@@ -21,7 +21,7 @@ namespace deep_gemm::epilogue::post_expert_norm {
 template <uint32_t kHidden>
 static constexpr uint32_t kNumPartials = kHidden / 128;
 
-#if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
+#if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900)) or defined(__CLION_IDE__)
 
 // The squared norm of `x * gamma` over the 128 columns of one row a half warp owns, 8 BF16 values (`packed`) per lane;
 // `gamma` points at the lane's first column. The result is valid in every lane of the half warp
@@ -107,10 +107,12 @@ CUTLASS_DEVICE float get_slot_scales(const norm_buffer_t& norm_buffer, const uin
     return scale;
 }
 
+#if (__CUDA_ARCH__ >= 1000) or defined(__CLION_IDE__)
 // Combine: `gamma` is shared by all slots, so it multiplies the reduced FP32 sum of two columns once
 CUTLASS_DEVICE float2 apply_gamma(const float2& value, const float* gamma) {
     return __fmul2_rn(value, __ldg(reinterpret_cast<const float2*>(gamma)));
 }
+#endif
 
 #endif
 

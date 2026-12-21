@@ -1,8 +1,6 @@
 #pragma once
 
-// Frozen SM90 Mega MoE heuristics on `layout/mega_moe.cuh` and `scheduler/mega_moe.cuh` (fork-only, see
-// `AI/mega-moe-fork.md`). The MMA-kind helpers come from upstream's `mega_moe_inference.hpp`.
-// NOTES: `impls/sm90_fp8_fp4_mega_moe.hpp` stays byte-identical, so `apis/sm90_mega_moe.hpp` includes this header first
+// The MMA-kind helpers come from upstream's `mega_moe_inference.hpp`.
 
 #include <algorithm>
 #include <cmath>
@@ -264,7 +262,7 @@ static std::pair<int, int> get_sm90_pipeline_config_for_mega_moe(
     const int& num_bytes_per_pull, const int& store_block_m_l1, const int& store_block_m_l2,
     const int& sf_block_m, const int& sf_block_n,
     const int& num_dispatch_warps, const int& num_math_warps,
-    const bool& with_shared, const bool& routed_fp8, const bool& routed_nvfp4, const bool& pingpong) {
+    const bool& with_shared, const bool& routed_fp8, const bool& routed_nvfp4, const bool& pingpong, const bool& gated_activation) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumAmaxSlots = 2;
 
@@ -277,7 +275,7 @@ static std::pair<int, int> get_sm90_pipeline_config_for_mega_moe(
     const int smem_send_buffers_size = align(
         static_cast<int>(layout::Buffer(layout::Data(num_bytes_per_pull), num_dispatch_warps, 1).get_num_bytes()),
         kSmemAlignment);
-    const int smem_cd_l1 = store_block_m_l1 * (block_n / 2) * (routed_nvfp4 ? static_cast<int>(sizeof(nv_bfloat16)) : 1);
+    const int smem_cd_l1 = store_block_m_l1 * (gated_activation ? block_n / 2 : block_n) * (routed_nvfp4 ? static_cast<int>(sizeof(nv_bfloat16)) : 1);
     const int smem_cd_l2 = store_block_m_l2 * block_n * static_cast<int>(sizeof(nv_bfloat16));
     const int smem_cd = num_pipelines * align(std::max(smem_cd_l1, smem_cd_l2), kSmemAlignment);
     const int smem_amax = (num_math_warps + num_pipelines * kNumAmaxSlots) * block_m * static_cast<int>(sizeof(float));
@@ -312,7 +310,8 @@ static MegaMoEConfig get_mega_moe_config(
     const int& num_shared_experts = 0,
     const bool& routed_fp8 = false,
     const bool& routed_nvfp4 = false,
-    const int& num_launch_tokens = 0) {
+    const int& num_launch_tokens = 0,
+    const bool& gated_activation = true) {
     const bool is_sm90 = jit->device.get_arch_major() == 9;
 
     // Block config
@@ -368,7 +367,7 @@ static MegaMoEConfig get_mega_moe_config(
             block_m, block_n, block_k, num_bytes_per_pull, store_block_m_l1, store_block_m_l2,
             sf_block_m, sf_block_n,
             num_dispatch_threads / 32, num_epilogue_threads / 32,
-            num_shared_experts > 0, routed_fp8, routed_nvfp4, pingpong) :
+            num_shared_experts > 0, routed_fp8, routed_nvfp4, pingpong, gated_activation) :
         get_pipeline_config_for_mega_moe(
             SM100ArchSpec::smem_capacity,
             num_experts, hidden,

@@ -37,10 +37,13 @@ static void sm90_fp8_fp4_mega_moe(
     const float& activation_beta,
     const bool& fast_math,
     const bool& routed_fp8,
-    const MegaMoEActivation& activation = MegaMoEActivation::kSwiGLU,
-    const std::optional<std::pair<torch::stable::Tensor, torch::stable::Tensor>>& nvfp4_global_scales = std::nullopt
+    const MegaMoEActivation& activation,
+    const std::optional<std::pair<torch::stable::Tensor, torch::stable::Tensor>>& nvfp4_global_scales,
+    const float* post_expert_norm_scales = nullptr,
+    const float& post_expert_norm_eps = 0.0f
 ) {
     const bool routed_nvfp4 = nvfp4_global_scales.has_value();
+    const bool gated_activation = activation != MegaMoEActivation::kReLU2;
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
     const auto num_ring_tokens = static_cast<int>(l1_acts.size(0));
@@ -52,7 +55,7 @@ static void sm90_fp8_fp4_mega_moe(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens_for_block_m, num_topk, hidden, intermediate_hidden,
         num_ring_tokens, num_sf_ring_tokens,
-        routed_nvfp4 ? MmaKind::BF16 : MmaKind::MXFP8FP4, num_shared_experts, routed_fp8, routed_nvfp4, num_tokens);
+        routed_nvfp4 ? MmaKind::BF16 : MmaKind::MXFP8FP4, num_shared_experts, routed_fp8, routed_nvfp4, num_tokens, gated_activation);
 
     // Make tensormap
     constexpr int kGranK = 32;
@@ -91,11 +94,12 @@ static void sm90_fp8_fp4_mega_moe(
     const auto tensor_map_l1_acts = acts_desc(l1_acts, hidden, config.num_ring_tokens, config.block_k, config.load_block_m, config.swizzle_acts_mode);
     const auto tensor_map_l1_acts_sf = routed_nvfp4 ? tensor_map_l1_acts : sf_desc(l1_acts_sf, config.num_sf_ring_tokens, hidden, config.sf_block_m, 1);
     const auto tensor_map_l1_weights = routed_weights_desc(l1_weights);
-    const auto tensor_map_l1_weights_sf = weights_sf_desc(l1_weights_sf, intermediate_hidden * 2, hidden, num_experts_per_rank);
-    const int l1_store_block_n = routed_nvfp4 and config.block_n == 192 ? 32 : config.block_n / 2;
+    const int l1_factor = gated_activation ? 2 : 1;
+    const auto tensor_map_l1_weights_sf = weights_sf_desc(l1_weights_sf, intermediate_hidden * l1_factor, hidden, num_experts_per_rank);
+    const int l1_store_block_n = routed_nvfp4 and config.block_n == 192 ? 32 : config.block_n / l1_factor;
     const auto tensor_map_l1_output = acts_desc(l2_acts, intermediate_hidden, config.num_ring_tokens, l1_store_block_n,
                                                 routed_nvfp4 ? config.load_block_m : config.block_m,
-                                                routed_nvfp4 ? 2 * l1_store_block_n : config.swizzle_acts_mode / 2);
+                                                l1_store_block_n * (routed_nvfp4 ? 2 : 1));
     const auto tensor_map_l2_acts = acts_desc(l2_acts, intermediate_hidden, config.num_ring_tokens, config.block_k, config.load_block_m, config.swizzle_acts_mode);
     const auto tensor_map_l2_acts_sf = routed_nvfp4 ? tensor_map_l2_acts : sf_desc(l2_acts_sf, config.num_sf_ring_tokens, intermediate_hidden, config.sf_block_m, 1);
     const auto tensor_map_l2_weights = routed_weights_desc(l2_weights);
@@ -162,7 +166,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
-        {}
+        {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -178,6 +182,7 @@ static void __instantiate_kernel() {{
         config.num_bytes_per_pull,
         config.num_dispatch_threads, config.num_non_epilogue_threads, config.num_epilogue_threads,
         num_sms, num_ranks,
+        activation == MegaMoEActivation::kReLU2 ? "MegaMoEActivation::kReLU2" :
         activation == MegaMoEActivation::kSiTU ? "MegaMoEActivation::kSiTU" : "MegaMoEActivation::kSwiGLU",
         to_string(activation_clamp),
         clamp_after_silu ? "true" : "false",
@@ -186,7 +191,8 @@ static void __instantiate_kernel() {{
         fast_math ? "true" : "false",
         config.pingpong ? "true" : "false",
         routed_fp8 ? "true" : "false",
-        routed_nvfp4 ? "true" : "false"));
+        routed_nvfp4 ? "true" : "false",
+        post_expert_norm_scales != nullptr ? "true" : "false"));
 
     // Launch
     jit->launch(
@@ -219,7 +225,8 @@ static void __instantiate_kernel() {{
         tensor_map_shared_l2_weights,
         tensor_map_shared_l2_weights_sf,
         routed_nvfp4 ? nvfp4_global_scales->first.const_data_ptr<float>() : nullptr,
-        routed_nvfp4 ? nvfp4_global_scales->second.const_data_ptr<float>() : nullptr);
+        routed_nvfp4 ? nvfp4_global_scales->second.const_data_ptr<float>() : nullptr,
+        post_expert_norm_scales, post_expert_norm_eps);
 }
 
 } // namespace deep_gemm
