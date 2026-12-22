@@ -317,7 +317,9 @@ static void fp8_fp4_mega_moe_inference(
     const std::optional<float>& rms_eps,
     const float& activation_alpha,
     const float& activation_beta,
-    const std::optional<int>& num_tokens_for_block_m
+    const std::optional<int>& num_tokens_for_block_m,
+    const std::optional<torch::stable::Tensor>& split_route_cfg,
+    const int& max_splits
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
@@ -421,6 +423,11 @@ static void fp8_fp4_mega_moe_inference(
     DG_HOST_ASSERT(torch_compat::nbytes(sym_buffer) >= static_cast<size_t>(layout_info.num_bytes));
     DG_HOST_ASSERT(num_experts == num_experts_);
 
+    DG_HOST_ASSERT(max_splits == 0 ? not split_route_cfg.has_value() :
+                   split_route_cfg.has_value() and split_route_cfg->dim() == 1 and
+                   split_route_cfg->size(0) == num_experts + 2 and 0 < max_splits and max_splits <= 16 and
+                   num_experts <= 511 and num_experts_per_rank <= 64 and num_ranks <= 16);
+
     // Already registered tensors
     const auto [x, x_sf, topk_idx, topk_weights,
                 shared_l1_acts, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
@@ -448,7 +455,8 @@ static void fp8_fp4_mega_moe_inference(
             num_tokens, block_m_num_tokens, num_topk,
             hidden, intermediate_hidden,
             activation, activation_clamp, activation_alpha, activation_beta,
-            fast_math, rms_weights, rms_eps.value_or(0.0f)
+            fast_math, rms_weights, rms_eps.value_or(0.0f),
+            split_route_cfg, max_splits
         );
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
@@ -655,7 +663,8 @@ static void fp8_fp4_mega_moe_inference(
     const std::optional<double>& rms_eps,
     const double& activation_alpha,
     const double& activation_beta,
-    const std::optional<int64_t>& num_tokens_for_block_m) {
+    const std::optional<int64_t>& num_tokens_for_block_m,
+    const std::optional<torch::stable::Tensor>& split_route_cfg, const int64_t& max_splits) {
     DG_HOST_ASSERT(recipe.size() == 3);
     mega_moe::inference::fp8_fp4_mega_moe_inference(
         y, {l1_weights, l1_weights_sf}, {l2_weights, l2_weights_sf},
@@ -669,7 +678,7 @@ static void fp8_fp4_mega_moe_inference(
         activation, to_optional_float(activation_clamp_opt), fast_math,
         rms_weights, to_optional_float(rms_eps),
         static_cast<float>(activation_alpha), static_cast<float>(activation_beta),
-        to_optional_int(num_tokens_for_block_m));
+        to_optional_int(num_tokens_for_block_m), split_route_cfg, mega_moe::inference::checked_int(max_splits));
 }
 
 static void bf16_mega_moe_inference(
@@ -705,7 +714,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(deep_gemm, m) {
     m.def("get_block_m_for_mega_moe_inference(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_tokens, int num_topk, str mma_type) -> int");
     m.def("get_symm_buffer_size_for_mega_moe_inference(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, str mma_type, str activation, int num_shared_experts=0) -> (int, int[])");
     m.def("_slice_symm_buffer_for_mega_moe_inference(Tensor(a) buffer, int[] layout_info) -> (Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a))");
-    m.def("fp8_fp4_mega_moe_inference(Tensor(a!) y, Tensor l1_weights, Tensor l1_weights_sf, Tensor l2_weights, Tensor l2_weights_sf, Tensor? shared_l1_weights, Tensor? shared_l1_weights_sf, Tensor? shared_l2_weights, Tensor? shared_l2_weights_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, Tensor? rms_weights, float? rms_eps, float activation_alpha, float activation_beta, int? num_tokens_for_block_m=None) -> ()");
+    m.def("fp8_fp4_mega_moe_inference(Tensor(a!) y, Tensor l1_weights, Tensor l1_weights_sf, Tensor l2_weights, Tensor l2_weights_sf, Tensor? shared_l1_weights, Tensor? shared_l1_weights_sf, Tensor? shared_l2_weights, Tensor? shared_l2_weights_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, Tensor? rms_weights, float? rms_eps, float activation_alpha, float activation_beta, int? num_tokens_for_block_m=None, Tensor? split_route_cfg=None, int max_splits=0) -> ()");
     m.def("bf16_mega_moe_inference(Tensor(a!) y, Tensor l1_weights, Tensor l2_weights, Tensor? shared_l1_weights_opt, Tensor? shared_l2_weights_opt, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, str activation, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, int? num_tokens_for_block_m=None) -> ()");
 }
 

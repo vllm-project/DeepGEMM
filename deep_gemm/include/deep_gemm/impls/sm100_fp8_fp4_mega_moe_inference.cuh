@@ -17,6 +17,8 @@
 #include <deep_gemm/ptx/math.cuh>
 #include <deep_gemm/ptx/utils.cuh>
 
+#include <deep_gemm/impls/lag0_dispatch.cuh>
+
 namespace deep_gemm {
 
 template <bool kFastMath>
@@ -67,6 +69,7 @@ template <
     bool kUseSiTU,
     bool kFastMath, bool kWithRMSNorm,
     typename weight_dtype_t, typename output_dtype_t,
+    uint32_t kMaxSplits = 0,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
@@ -87,7 +90,7 @@ template <
 CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void
 sm100_fp8_fp4_mega_moe_inference_impl(
     void* y,
-    int* cumulative_local_expert_recv_stats,
+    cute::conditional_t<kMaxSplits == 0, int*, layout::inference::SplitDispatchArgs> dispatch_args,
     const uint32_t num_tokens,
     const __grid_constant__ layout::SymBuffer<kNumRanks> sym_buffer,
     const __grid_constant__ cute::TmaDescriptor tensor_map_l1_acts,
@@ -234,8 +237,14 @@ sm100_fp8_fp4_mega_moe_inference_impl(
     constexpr uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2;
     constexpr uint32_t AMAX_REDUCTION_WARP_BUFFER_SIZE = STORE_BLOCK_M / 2; // float2
 
+    constexpr bool kLag0 = kMaxSplits > 0;
+    constexpr uint32_t kNumLogicalExperts = kNumExperts - kMaxSplits;
+    constexpr uint32_t kCountWords = kNumLogicalExperts + 6 * kMaxSplits;
+    constexpr uint32_t kScratchWords = kLag0 ? (kNumRanks + 1) * (kMaxSplits + 1) : 0;
+    static_assert(kNumExperts + kScratchWords <= layout::inference::MegaMoESignals::kNumMaxExperts);
+
     struct SharedStorage {
-        alignas(kSharedMemoryAlignment) uint32_t expert_token_count[kNumExperts];
+        alignas(kSharedMemoryAlignment) uint32_t expert_token_count[kCountWords];
         alignas(kSharedMemoryAlignment) uint8_t dispatch_send_buffer[kNumDispatchWarps][kNumPullTokens][kNumBytesPerPull];
         union {
             struct {
@@ -291,7 +300,7 @@ sm100_fp8_fp4_mega_moe_inference_impl(
             // The bytes must be 8 bytes aligned
             ptx::st_shared_bulk(
                 shared_storage.expert_token_count,
-                math::constexpr_align<uint32_t>(kNumExperts * sizeof(uint32_t), kSharedMemoryAlignment)
+                math::constexpr_align<uint32_t>(kCountWords * sizeof(uint32_t), kSharedMemoryAlignment)
             );
         }
     } else if (warp_idx == 1) {
@@ -387,7 +396,7 @@ sm100_fp8_fp4_mega_moe_inference_impl(
     constexpr uint32_t kEpilogueGridSyncIndex = 1;
 
     // Different warp roles
-    if (warp_idx < kNumDispatchWarps) {
+    if (warp_idx < kNumDispatchWarps && !kLag0) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumDispatchRegisters>();
 
@@ -446,12 +455,22 @@ sm100_fp8_fp4_mega_moe_inference_impl(
                 expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
             ptx::st_relaxed_sys(sym_buffer.map(dst_ptr, dst_rank_idx), token_topk_idx + 1);
         });
+    }
+    if (warp_idx < kNumDispatchWarps) {
+        if constexpr (kLag0) {
+            cutlass::arch::warpgroup_reg_dealloc<kNumDispatchRegisters>();
+            using Dispatch = lag0::Dispatch<kNumLogicalExperts, kMaxSplits, kNumExpertsPerRank, kNumRanks, kNumSMs,
+                                            BLOCK_M, kNumTopk, kNumMaxTokensPerRank, kNumDispatchThreads>;
+            Dispatch::run(dispatch_args.cfg, workspace, sym_buffer, shared_storage.expert_token_count,
+                          buffer.input_topk_idx_buffer.get_base_ptr<int64_t>(), num_tokens, kDispatchBarrierIdx);
+        }
 
         // Wait for every source rank's token count
         scheduler.fetch_expert_recv_count();
 
         // Ensure all dispatch warps have read the counts before cleanup
-        ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        if constexpr (!kLag0)
+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Pull token data and SF from the remote ranks into the local ring buffer
         uint32_t pull_mbarrier_phase = 0, num_pull_tokens = 0;
@@ -732,6 +751,10 @@ sm100_fp8_fp4_mega_moe_inference_impl(
             }
         }
 
+        // Join before the epilogue grid sync, after pulls can no longer wait on ring reuse.
+        if constexpr (kLag0)
+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+
         // Clean workspace for the next usage, and also do cumulative stats
         // NOTES: it is overlapped with combine reduction epilogue
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
@@ -740,7 +763,7 @@ sm100_fp8_fp4_mega_moe_inference_impl(
         if (sm_idx == 0) {
             // SM 0: clear expert send count and schedule task counters
             #pragma unroll
-            for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
+            for (uint32_t i = thread_idx; i < kNumExperts + kScratchWords; i += kNumDispatchThreads)
                 *workspace.get_expert_send_count_ptr(i) = 0;
             if (warp_idx == 0 and cute::elect_one_sync()) {
                 #pragma unroll
@@ -769,16 +792,24 @@ sm100_fp8_fp4_mega_moe_inference_impl(
                 // Clean expert token count, and add cumulative results
                 DG_STATIC_ASSERT(kNumDispatchWarps >= 2, "Not enough dispatch warps");
                 if (warp_idx == 0) {
-                    *workspace.get_expert_recv_count_sum_ptr(i) = 0;
+                    if (!kLag0 || lane_idx == 0)
+                        *workspace.get_expert_recv_count_sum_ptr(i) = 0;
                 } else if (warp_idx == 1) {
-                    if (cute::elect_one_sync() and cumulative_local_expert_recv_stats != nullptr)
-                        ptx::red_add(cumulative_local_expert_recv_stats + i, static_cast<int>(num_recv_tokens));
+                    int* stats;
+                    if constexpr (kLag0)
+                        stats = dispatch_args.stats;
+                    else
+                        stats = dispatch_args;
+                    if (cute::elect_one_sync() and stats != nullptr)
+                        ptx::red_add(stats + i, static_cast<int>(num_recv_tokens));
                     __syncwarp();
                 }
 
-
                 // Clean L1 and L2 full stuffs and ring buffer counts
                 for (uint32_t j = thread_idx; j < num_recv_m_blocks; j += kNumDispatchThreads) {
+                    // On wrap, the first generation already owns this ring slot's reset.
+                    if (kLag0 && expert_pool_block_offset + j >= kNumRingBlocks)
+                        break;
                     *workspace.get_l1_full_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
                     *workspace.get_l1_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
                     *workspace.get_l2_full_mask_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
@@ -797,7 +828,8 @@ sm100_fp8_fp4_mega_moe_inference_impl(
                 for (uint32_t source_idx = lane_idx; source_idx < num_source_tokens; source_idx += 32)
                     *workspace.get_src_token_topk_idx_ptr(pair_idx / kNumRanks, pair_idx % kNumRanks, source_idx) = 0;
                 __syncwarp();
-                *count_ptr = 0;
+                if (!kLag0 || lane_idx == 0)
+                    *count_ptr = 0;
             }
         }
 
@@ -1108,7 +1140,8 @@ sm100_fp8_fp4_mega_moe_inference_impl(
             ptx::red_add_rel_sys(workspace.get_combine_ready_count_ptr(epilogue_thread_idx), uint64_t(-1));
 
         // Wait for dispatch warps to cache expert counts before starting the epilogue
-        ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        if constexpr (!kLag0)
+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Persistently schedule over blocks
         uint32_t current_iter_idx = 0;
@@ -1533,6 +1566,10 @@ sm100_fp8_fp4_mega_moe_inference_impl(
         uint32_t load_stage_idx = 0;
 
         DG_STATIC_ASSERT(kNumRanks <= kNumEpilogueThreads, "Insufficient threads for combine readiness");
+
+        // Order all dispatch reads and ID stores before cross-CTA cleanup and Combine.
+        if constexpr (kLag0)
+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
         // All local L2 writes are done after this grid sync
         comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(

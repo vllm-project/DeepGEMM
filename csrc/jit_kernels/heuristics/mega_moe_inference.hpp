@@ -129,7 +129,7 @@ static std::tuple<int, int, int, int, int> get_block_config_for_mega_moe_inferen
 
 static std::pair<int, int> get_pipeline_config_for_mega_moe_inference(
     const int& smem_capacity,
-    const int& num_experts, const int& hidden,
+    const int& count_words, const int& hidden,
     const int& block_m, const int& block_n, const int& block_k, 
     const int& num_bytes_per_pull, const int& num_pull_tokens, const int& store_block_m,
     const int& sf_block_m, const int& sf_block_n, const int& gran_k,
@@ -145,7 +145,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_inference(
 
     // Dispatch region
     const int smem_expert_count_size = align(
-        num_experts * static_cast<int>(sizeof(uint32_t)), kSmemAlignment);
+        count_words * static_cast<int>(sizeof(uint32_t)), kSmemAlignment);
     const int smem_send_buffers_size = align(
         num_dispatch_warps * (num_bytes_per_pull * num_pull_tokens), kSmemAlignment);
     const int smem_dispatch_size = smem_expert_count_size + smem_send_buffers_size;
@@ -200,7 +200,7 @@ static MegaMoEInferenceConfig get_mega_moe_inference_config(
     const int& hidden, const int& intermediate_hidden,
     const int& num_ring_tokens,
     const int& num_sf_ring_tokens,
-    const MmaKind& mma_kind) {
+    const MmaKind& mma_kind, int max_splits = 0) {
 
     // Block config
     const auto [cluster_size, block_m, store_block_m, block_k, num_epilogue_threads] =
@@ -229,9 +229,10 @@ static MegaMoEInferenceConfig get_mega_moe_inference_config(
         num_bytes_per_pull = hidden;
 
     // Pipeline
+    const int count_words = num_experts + 5 * max_splits;
     const auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe_inference(
         SM100ArchSpec::smem_capacity,
-        num_experts, hidden,
+        count_words, hidden,
         block_m, block_n, block_k, num_bytes_per_pull, num_pull_tokens, store_block_m,
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,

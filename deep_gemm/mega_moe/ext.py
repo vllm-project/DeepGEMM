@@ -226,7 +226,10 @@ def fp8_fp4_mega_moe(
     post_expert_norm_scales: Optional[torch.Tensor] = None,
     post_expert_norm_eps: float = 0.0,
     x_bf16: Optional[torch.Tensor] = None,
-    weight_layout: str = "native"
+    weight_layout: str = "native",
+    *,
+    split_route_cfg: Optional[torch.Tensor] = None,
+    max_splits: int = 0
 ) -> None:
     """Launch the default kernel, or the SM100 extension for ReLU² and per-expert output RMSNorm.
 
@@ -242,6 +245,9 @@ def fp8_fp4_mega_moe(
     expert's input SF with ``get_block_m_for_mega_moe`` of that value.
     """
     validate_weight_layout(weight_layout)
+    if (split_route_cfg is not None or max_splits) and (
+            getattr(sym_buffer, 'is_fp8_fp4_ext', False) or weight_layout != 'native' or _is_sm90(y.device)):
+        raise ValueError('Split dispatch requires native SM100 Mega MoE inference')
     if getattr(sym_buffer, 'is_fp8_fp4_ext', False):
         assert activation == sym_buffer.activation, 'The launch and buffer must use the same activation'
         assert post_expert_norm_scales is None or sym_buffer.with_post_expert_norm, \
@@ -267,7 +273,8 @@ def fp8_fp4_mega_moe(
             y, l1_weights, l2_weights, sym_buffer,
             shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats,
             recipe or (1, 1, 32), activation, activation_clamp, fast_math, rms_weights, rms_eps,
-            activation_alpha, activation_beta, num_tokens_for_block_m)
+            activation_alpha, activation_beta, num_tokens_for_block_m,
+            split_route_cfg=split_route_cfg, max_splits=max_splits)
     assert rms_weights is None, 'RMSNorm is SM100-only'
     assert getattr(sym_buffer, 'is_sm90_layout', False), \
         'SM90 needs the buffer of `SymmBuffer` / `get_symm_buffer_for_mega_moe`, the `_inference` buffers have the SM100 layout'
