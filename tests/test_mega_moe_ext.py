@@ -540,7 +540,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         assert diff < max_diff and max_token_diff < max_token_diff_limit, f'calc_diff={diff}, max_token_diff={max_token_diff}'
         if (i + 1) % 100 == 0 or i == num_correctness_tests - 1:
             dist_print(f' > Correctness test #{i + 1}/{num_correctness_tests} passed', once_in_node=True)
-    if is_fp8_ext or args.check_block_m_hint:
+    # Exercise repeated amax slot reuse on the SM90 routed FP8 path with different expert assignments.
+    check_amax_reuse = is_block_sf and block_m == 128 and num_shared_experts == 0 and num_correctness_tests > 0
+    if is_fp8_ext or args.check_block_m_hint or check_amax_reuse:
         # Keep graph addresses fixed while the same token changes destination rank.
         original = topk_idx.clone()
         shift = num_experts_per_rank if num_ranks > 1 else 1

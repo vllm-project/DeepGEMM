@@ -54,6 +54,49 @@ CUTLASS_DEVICE void fence_view_async_shared() {
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 }
 
+// Each CTA owns the full barrier for its incoming amax and the empty barrier for its outgoing amax.
+// After all readers have synchronized, release local shared reads to the peer's next cluster shared writes.
+CUTLASS_DEVICE void release_amax_slot(const cutlass::arch::ClusterTransactionBarrier& empty, uint32_t peer) {
+    const auto addr = ptx::mapa_shared(static_cast<uint32_t>(__cvta_generic_to_shared(&empty)), peer);
+    asm volatile("fence.release.sync_restrict::shared::cta.cluster;\n\t"
+                 "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];"
+                 :: "r"(addr) : "memory");
+}
+
+CUTLASS_DEVICE void acquire_amax_slot(const cutlass::arch::ClusterTransactionBarrier& empty, uint32_t full_phase) {
+    // A slot is reused every two L1 tasks. Its previous phase is the opposite of the current full phase.
+    const auto addr = static_cast<uint32_t>(__cvta_generic_to_shared(&empty));
+    asm volatile("{ .reg .pred done;\n\t"
+                 "WAIT_EMPTY: mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 done, [%0], %1, %2;\n\t"
+                 "@!done bra WAIT_EMPTY;\n\t"
+                 "fence.acquire.sync_restrict::shared::cluster.cluster;\n\t}"
+                 :: "r"(addr), "r"(full_phase ^ 1u), "r"(0x989680u) : "memory");
+}
+
+// The full barrier accounts for st.async bytes independently of the empty barrier controlling slot reuse.
+CUTLASS_DEVICE void expect_peer_amax(const cutlass::arch::ClusterTransactionBarrier& full, uint32_t peer, uint32_t bytes) {
+    const auto addr = ptx::mapa_shared(static_cast<uint32_t>(__cvta_generic_to_shared(&full)), peer);
+    asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [%0], %1;"
+                 :: "r"(addr), "r"(bytes) : "memory");
+}
+
+CUTLASS_DEVICE void wait_peer_amax(const cutlass::arch::ClusterTransactionBarrier& full, uint32_t phase) {
+    const auto addr = static_cast<uint32_t>(__cvta_generic_to_shared(&full));
+    asm volatile("{ .reg .pred done;\n\t"
+                 "WAIT_FULL: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 done, [%0], %1, %2;\n\t"
+                 "@!done bra WAIT_FULL;\n\t}"
+                 :: "r"(addr), "r"(phase), "r"(0x989680u) : "memory");
+}
+
+// The L2 loader acquires the mask, and dispatch acquires the counter. Both need to observe the work
+// preceding the fence, but the two notifications do not need to be ordered with respect to each other.
+CUTLASS_DEVICE void publish_l1_tile(uint64_t* l2_full_mask, uint32_t n_block_idx, uint32_t* l1_empty_count) {
+    asm volatile("fence.acq_rel.gpu;\n\t"
+                 "red.relaxed.gpu.global.xor.b64 [%0], %1;\n\t"
+                 "red.relaxed.gpu.global.add.u32 [%2], %3;"
+                 :: "l"(l2_full_mask), "l"(1ull << n_block_idx), "l"(l1_empty_count), "r"(1u) : "memory");
+}
+
 } // namespace ordered_ptx
 
 // An 8-entry E4M3 lookup table of the FP4 (E2M1) magnitudes times `2 ^ (shift - 5)`, for `shift` in [0, 11]
@@ -328,6 +371,9 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
 
     // Amax exchange slots between the 2 CTAs of a cluster
     constexpr uint32_t kNumAmaxSlots = 2;
+    // Only the routed FP8 tokens-on-M path uses a single pipeline with this amax protocol.
+    constexpr bool kUseAmaxHandoff = kTokensOnM and not kHasShared;
+    struct NoAmaxBarriers {};
 
     struct SharedStorage {
         alignas(kSharedMemoryAlignment) uint32_t expert_token_count[kNumExperts];
@@ -350,7 +396,12 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         Barrier combine_barriers[kNumMathWarps * 2];
         Barrier task_info_full_barriers[kNumScheduleStages];
         Barrier task_info_empty_barriers[kNumScheduleStages];
+        [[no_unique_address]] std::conditional_t<kUseAmaxHandoff, Barrier[kNumAmaxSlots], NoAmaxBarriers> peer_amax_empty_barriers;
     };
+    // Keep the host's dynamic shared memory size and pipeline depth unchanged.
+    constexpr auto kScheduleEnd = offsetof(SharedStorage, task_info_empty_barriers) + sizeof(SharedStorage::task_info_empty_barriers);
+    DG_STATIC_ASSERT(sizeof(SharedStorage) == math::constexpr_align<size_t>(kScheduleEnd, kSharedMemoryAlignment),
+                     "Amax empty barriers must fit in the existing alignment padding");
     constexpr uint32_t kNumReusableSmemBytes = offsetof(SharedStorage, peer_amax);
     DG_STATIC_ASSERT(not kRoutedFP8 or (offsetof(SharedStorage, smem_sfb) % 128 == 0 and sizeof(SharedStorage::smem_sfb[0]) % 128 == 0),
                      "Block weight SF TMA destinations must be 128-byte aligned");
@@ -393,6 +444,11 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             #pragma unroll
             for (uint32_t i = 0; i < kNumPipelines * kNumAmaxSlots; ++ i)
                 shared_storage.peer_amax_full_barriers[i / kNumAmaxSlots][i % kNumAmaxSlots].init(1);
+            if constexpr (kUseAmaxHandoff) {
+                #pragma unroll
+                for (uint32_t i = 0; i < kNumAmaxSlots; ++ i)
+                    shared_storage.peer_amax_empty_barriers[i].init(1);
+            }
             #pragma unroll
             for (uint32_t i = 0; i < kNumMathWarps * 2; ++ i)
                 shared_storage.combine_barriers[i].init(1);
@@ -1534,18 +1590,28 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         amax[r] = math::warp_reduce<4, false>(amax[r], math::ReduceMax<float>());
                     }
 
-                    // Every warp sends the amax of its 16 tokens to the peer CTA, whose barrier takes all of them
-                    // NOTES: only thread 0 sets the expected bytes, a transaction count may go negative until then
-                    // `st.async` is a weak write, so order the earlier shared memory accesses at cluster scope before it,
-                    // as the cooperative epilogue does
-                    ptx::fence_acq_rel_cluster();
-                    if (epilogue_thread_idx == 0)
-                        peer_amax_full_barrier.arrive_and_expect_tx(BLOCK_M * sizeof(float), peer_cta_idx);
+                    // Each warp sends 16 amax values. Thread 0 accounts for the bytes of all warps.
+                    // The transaction count may go negative before the expected bytes are set.
+                    if constexpr (kUseAmaxHandoff) {
+                        // Only senders wait. The peer needs every one of their stores to complete full,
+                        // so it cannot return the next empty phase while a sender is still waiting.
+                        if (quad_idx < 2 and num_linear1_tasks >= kNumAmaxSlots)
+                            ordered_ptx::acquire_amax_slot(shared_storage.peer_amax_empty_barriers[amax_slot_idx], amax_slot_phase);
+                        if (epilogue_thread_idx == 0)
+                            ordered_ptx::expect_peer_amax(peer_amax_full_barrier, peer_cta_idx, BLOCK_M * sizeof(float));
+                    } else {
+                        ptx::fence_acq_rel_cluster();
+                        if (epilogue_thread_idx == 0)
+                            peer_amax_full_barrier.arrive_and_expect_tx(BLOCK_M * sizeof(float), peer_cta_idx);
+                    }
                     if (quad_idx < 2) {
                         ptx::st_async_cluster_u32(reinterpret_cast<float*>(shared_storage.peer_amax[0][amax_slot_idx]) + token_idx + quad_idx * 8,
                                                   __float_as_uint(quad_idx == 0 ? amax[0] : amax[1]), peer_cta_idx, peer_amax_full_barrier);
                     }
-                    peer_amax_full_barrier.wait(amax_slot_phase);
+                    if constexpr (kUseAmaxHandoff)
+                        ordered_ptx::wait_peer_amax(peer_amax_full_barrier, amax_slot_phase);
+                    else
+                        peer_amax_full_barrier.wait(amax_slot_phase);
                     ++ num_linear1_tasks;
                     // L2 tasks stage in per-warp slots of the L1 output tile buffer, so wait for all warps before writing it
                     sync_epilogue();
@@ -1577,11 +1643,17 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     ordered_ptx::fence_view_async_shared();
                     sync_epilogue();
                     if (epilogue_thread_idx == 0) {
+                        // Every reader has passed sync_epilogue(), so the peer may now recycle this slot.
+                        if constexpr (kUseAmaxHandoff)
+                            ordered_ptx::release_amax_slot(shared_storage.peer_amax_empty_barriers[amax_slot_idx], peer_cta_idx);
                         const auto tensor_map_l1_output_ptr = is_shared ? &tensor_map_shared_l1_output : &tensor_map_l1_output;
                         cute::SM90_TMA_STORE_2D::copy(tensor_map_l1_output_ptr, shared_storage.smem_d[0].l1, n_block_idx * L1_OUT_BLOCK_N, m_idx);
                         cute::tma_store_arrive();
                         ptx::tma_store_wait<0>();
-                        if (is_shared) {
+                        if constexpr (kUseAmaxHandoff) {
+                            ordered_ptx::publish_l1_tile(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx,
+                                                         workspace.get_l1_empty_count_ptr(ring_block_idx));
+                        } else if (is_shared) {
                             ordered_ptx::red_add_rel(workspace.get_shared_l2_full_count_ptr(pool_block_idx), 1u);
                         } else {
                             L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx);
