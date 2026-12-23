@@ -212,6 +212,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {}, {},
+        {}, {},
         {}, {}
     >);
 }};
@@ -236,7 +237,9 @@ static void __instantiate_kernel() {{
         fast_math ? "true" : "false",
         rms_weights.has_value() ? "true" : "false",
         to_string(l1_weights.scalar_type()),
-        y.scalar_type() == torch::headeronly::ScalarType::Float ? "float" : "nv_bfloat16"));
+        y.scalar_type() == torch::headeronly::ScalarType::Float ? "float" : "nv_bfloat16",
+        config.use_simt_pull ? "true" : "false",
+        config.decode_shaped ? "true" : "false"));
 
     // Launch
     jit->launch(
