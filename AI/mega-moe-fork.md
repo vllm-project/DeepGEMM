@@ -1,7 +1,7 @@
 # Mega MoE: upstream files and fork files
 
 The fork (vllm-project/DeepGEMM) keeps every Mega MoE file that upstream (deepseek-ai/DeepGEMM) has equal to
-upstream, except for five kinds of hunks, and puts everything else in separate files. An upstream sync can then
+upstream, except for seven kinds of hunks, and puts everything else in separate files. An upstream sync can then
 copy upstream's files and re-apply the allowed hunks.
 
 ## The exactness rule
@@ -40,6 +40,19 @@ Allowed hunks:
    `mega_moe/inference.py`, and `--block-m-hint` in `tests/test_mega_moe_inference.py` (it also checks that a launch
    keyed on the rank's own tokens is bit-identical). Upstream deepseek-ai/DeepGEMM#541 adds the same argument;
    drop this hunk once upstream has it.
+6. SM103 SIMT register pull (`kUseSimtPull`), compact dispatch (`num_count_sms`) with local input L2 prefetch,
+   decode-shaped small single-block scheduling and `EVICT_FIRST` weight loads (`DecodeShapedMegaMoEScheduler`,
+   `num_covered_tokens <= block_m && block_m <= 64`), L1/L2 epilogue and MMA optimizations, and the `TopK=32, S=0`
+   combine shift-by-32 UB fix in `sm100_fp8_fp4_mega_moe_inference`. Files: `ptx/tma.cuh`,
+   `heuristics/mega_moe_inference.hpp`, `impls/sm100_fp8_fp4_mega_moe_inference.{hpp,cuh}`. Upstream
+   deepseek-ai/DeepGEMM#591 adds the same change (via `kDecodeShaped` on `MegaMoEScheduler`); drop this hunk once
+   upstream has it.
+7. Zero-overhead 2-parity no-trailing-barrier decode, early-SM zero-atomic inline dispatch, and per-rank negotiated
+   XOR-sentinel combine (`DG_MEGA_MOE_DECODE_SENTINEL=0` opt-out) in `sm100_fp8_fp4_mega_moe_inference`. Fits
+   persistent parity metadata in the existing padding before `combine_ready_count` (zero `SymmBuffer` size change) and
+   interoperates deadlock-free across uneven per-rank token counts. Files: `layout/mega_moe_inference.cuh`,
+   `heuristics/mega_moe_inference.hpp`, `impls/sm100_fp8_fp4_mega_moe_inference.{hpp,cuh}`. Upstream
+   deepseek-ai/DeepGEMM#592 adds the same change; drop this hunk once upstream has it.
 
 Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 
