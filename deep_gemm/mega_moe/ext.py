@@ -228,7 +228,7 @@ def fp8_fp4_mega_moe(
     x_bf16: Optional[torch.Tensor] = None,
     weight_layout: str = "native",
     *,
-    split_route_cfg: Optional[torch.Tensor] = None,
+    split_route_cfg: torch.Tensor | None = None,
     max_splits: int = 0
 ) -> None:
     """Launch the default kernel, or the SM100 extension for ReLU² and per-expert output RMSNorm.
@@ -243,6 +243,9 @@ def fp8_fp4_mega_moe(
     ``num_tokens_for_block_m`` (default: this rank's tokens) picks BLOCK_M. A rank receives the tokens of every rank, so
     with uneven token counts pass one value on all ranks, e.g. the mean tokens per rank, and lay out the FP8 shared
     expert's input SF with ``get_block_m_for_mega_moe`` of that value.
+
+    Native SM100 split dispatch takes ``deep_gemm.pack_split_route_cfg(...).to(sym_buffer.x.device)``
+    and the matching ``max_splits``. See ``fp8_fp4_mega_moe_inference`` for the input ID contract.
     """
     validate_weight_layout(weight_layout)
     if (split_route_cfg is not None or max_splits) and (

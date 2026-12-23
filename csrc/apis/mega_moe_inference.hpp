@@ -334,6 +334,21 @@ static void fp8_fp4_mega_moe_inference(
     DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep" or activation == "situ");
     DG_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == shared_l2_weights_tuple_opt.has_value());
 
+    const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
+    if (split_route_cfg.has_value()) {
+        DG_HOST_ASSERT(0 < max_splits and max_splits <= 16);
+        DG_HOST_ASSERT(2 * max_splits <= num_experts and num_experts <= 511);
+        DG_HOST_ASSERT(2 <= num_ranks and num_ranks <= 16 and num_experts <= 64 * num_ranks);
+        // Both x and topk_idx are views on the symmetric buffer's device.
+        DG_HOST_ASSERT(split_route_cfg->is_cuda());
+        DG_HOST_ASSERT(split_route_cfg->device() == sym_buffer.device() and split_route_cfg->device() == y.device());
+        DG_HOST_ASSERT(split_route_cfg->scalar_type() == torch::headeronly::ScalarType::Int);
+        DG_HOST_ASSERT(split_route_cfg->is_contiguous());
+        DG_HOST_ASSERT(split_route_cfg->dim() == 1 and split_route_cfg->size(0) == num_experts + 2);
+    } else {
+        DG_HOST_ASSERT(max_splits == 0);
+    }
+
     // Activation checks
     const auto activation_clamp =
         activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
@@ -411,7 +426,6 @@ static void fp8_fp4_mega_moe_inference(
     }
 
     // Check buffer bytes
-    const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts_ = num_experts_per_rank * num_ranks;
     const auto layout_info = build_symm_buffer_layout(
         num_ranks, num_experts,
@@ -422,11 +436,6 @@ static void fp8_fp4_mega_moe_inference(
     );
     DG_HOST_ASSERT(torch_compat::nbytes(sym_buffer) >= static_cast<size_t>(layout_info.num_bytes));
     DG_HOST_ASSERT(num_experts == num_experts_);
-
-    DG_HOST_ASSERT(max_splits == 0 ? not split_route_cfg.has_value() :
-                   split_route_cfg.has_value() and split_route_cfg->dim() == 1 and
-                   split_route_cfg->size(0) == num_experts + 2 and 0 < max_splits and max_splits <= 16 and
-                   num_experts <= 511 and num_experts_per_rank <= 64 and num_ranks <= 16);
 
     // Already registered tensors
     const auto [x, x_sf, topk_idx, topk_weights,

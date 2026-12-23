@@ -18,10 +18,58 @@ def test_pack_split_route_cfg():
     hosts[2], hosts[10] = torch.tensor([127, 2]), torch.tensor([10, 125])
     cfg = deep_gemm.pack_split_route_cfg(hosts, 2, 0, 3)
     assert cfg.shape == (130,) and cfg.dtype == torch.int32
+    assert cfg.device.type == 'cpu' and cfg.is_contiguous()
     pairs = [2 | (127 << 9), 10 | (125 << 9), 126 | (511 << 9)]
     assert cfg[125:128].tolist() == pairs
     assert cfg[[1, 2, 10]].tolist() == [1 | (1 << 9), pairs[0] | (1 << 18), pairs[1] | (2 << 18)]
     assert cfg[-2:].tolist() == [-1 - (1 << 2) - (1 << 10), -1]  # Bits 31 and 63
+
+
+@pytest.mark.parametrize('logical, max_splits', [(31, -1), (32, 0), (31, 17), (2, 4)])
+def test_pack_split_route_cfg_invalid_max_splits(logical, max_splits):
+    hosts = torch.stack((torch.arange(logical), torch.full((logical,), -1)), dim=1)
+    with pytest.raises(ValueError, match='max_splits'):
+        deep_gemm.pack_split_route_cfg(hosts, 2, 0, max_splits)
+
+
+def test_split_dispatch_default_schema():
+    cfg, splits = torch.ops.deep_gemm.fp8_fp4_mega_moe_inference.default._schema.arguments[-2:]
+    assert cfg.name == 'split_route_cfg' and cfg.has_default_value() and cfg.default_value is None
+    assert splits.name == 'max_splits' and splits.default_value == 0
+
+
+def test_split_dispatch_invalid_config():
+    if not torch.cuda.is_available():
+        pytest.skip('The native operator is registered for CUDA only')
+    device = torch.device('cuda', int(os.getenv('LOCAL_RANK', '0')))
+    hosts = torch.stack((torch.arange(63), torch.full((63,), -1)), dim=1)
+    cpu_cfg = deep_gemm.pack_split_route_cfg(hosts, 2, 0, 1)
+    cfg = cpu_cfg.to(device)
+
+    # Check the native boundary directly. Invalid configs must fail before
+    # inspecting weights or dereferencing the symmetric buffer pointers.
+    empty = torch.empty(0, device=device)
+
+    def reject(table, splits, message):
+        with pytest.raises(RuntimeError, match=message):
+            torch.ops.deep_gemm.fp8_fp4_mega_moe_inference(
+                empty, empty, empty, empty, empty, None, None, None, None, None,
+                empty, [0, 0], 0, 1920, 64, 1, [1, 1, 32], 'swiglu', None, True,
+                None, None, 1.0, 0.0, split_route_cfg=table, max_splits=splits)
+
+    reject(cpu_cfg, 1, 'is_cuda')
+    reject(cfg.float(), 1, 'scalar_type')
+    reject(cfg.repeat_interleave(2)[::2], 1, 'is_contiguous')
+    reject(cfg.unsqueeze(1), 1, 'dim')
+    reject(cfg[:-1], 1, 'size')
+    reject(torch.cat((cfg, cfg[:1])), 1, 'size')
+    reject(None, 1, 'max_splits')
+    reject(cfg, 0, 'max_splits')
+    reject(cfg, -1, 'max_splits')
+    reject(cfg, 17, 'max_splits')
+    if torch.cuda.device_count() > 1:
+        other = torch.device('cuda', (device.index + 1) % torch.cuda.device_count())
+        reject(torch.empty_like(cfg, device=other), 1, 'device')
 
 
 def import_baseline():
@@ -193,9 +241,21 @@ def test_split_dispatch():
     ids = buffer.topk_idx[:t]
     stats = torch.empty(50, dtype=torch.int32, device='cuda')
     hosts = torch.stack((torch.arange(384), torch.full((384,), -1)), dim=1)
-    cfg = deep_gemm.pack_split_route_cfg(hosts, 8, rank, 16).cuda()
+    cfg = deep_gemm.pack_split_route_cfg(hosts, 8, rank, 16).to(buffer.x.device)
 
-    kwargs = dict(activation_clamp=10, split_route_cfg=cfg, max_splits=16)
+    # K=0 control using the original native signature. The last physical slot
+    # on rank 7 (399) is outside the split path's logical expert range.
+    ids.fill_(-1)
+    ids[0, 0] = rank * 50 + 49
+    stats.zero_()
+    torch.ops.deep_gemm.fp8_fp4_mega_moe_inference(
+        y, *weights[0], *weights[1], None, None, None, None, stats,
+        buffer.buffer, buffer.handle.buffer_ptrs, rank, buffer.num_max_tokens_per_rank,
+        400, 6, [1, 1, 32], 'swiglu', 10.0, True, None, None, 1.0, 0.0)
+    assert stats.tolist() == [0] * 49 + [1]
+    assert ids[0, 0].item() == rank * 50 + 49
+
+    kwargs = {'activation_clamp': 10, 'split_route_cfg': cfg, 'max_splits': 16}
     ids.fill_(-1)
     deep_gemm.fp8_fp4_mega_moe(y, *weights, buffer, **kwargs)
     graph = torch.cuda.CUDAGraph()
