@@ -2,6 +2,7 @@ import argparse
 import os
 import random
 import sys
+import pytest
 import torch
 import torch.distributed as dist
 from typing import Optional, Tuple
@@ -10,6 +11,65 @@ import deep_gemm
 from deep_gemm.utils import align, per_token_cast_to_fp4, per_token_cast_to_fp8
 from deep_gemm.utils.dist import dist_print, init_dist, uneven_all_gather
 from deep_gemm.testing import bench_kineto, calc_diff
+
+
+def test_pack_split_route_cfg():
+    hosts = torch.stack((torch.arange(125), torch.full((125,), -1)), dim=1)
+    hosts[2], hosts[10] = torch.tensor([127, 2]), torch.tensor([10, 125])
+    cfg = deep_gemm.pack_split_route_cfg(hosts, 2, 0, 3)
+    assert cfg.shape == (130,) and cfg.dtype == torch.int32
+    assert cfg.device.type == 'cpu' and cfg.is_contiguous()
+    pairs = [2 | (127 << 9), 10 | (125 << 9), 126 | (511 << 9)]
+    assert cfg[125:128].tolist() == pairs
+    assert cfg[[1, 2, 10]].tolist() == [1 | (1 << 9), pairs[0] | (1 << 18), pairs[1] | (2 << 18)]
+    assert cfg[-2:].tolist() == [-1 - (1 << 2) - (1 << 10), -1]  # Bits 31 and 63
+
+
+@pytest.mark.parametrize('logical, max_splits', [(31, -1), (32, 0), (31, 17), (2, 4)])
+def test_pack_split_route_cfg_invalid_max_splits(logical, max_splits):
+    hosts = torch.stack((torch.arange(logical), torch.full((logical,), -1)), dim=1)
+    with pytest.raises(ValueError, match='max_splits'):
+        deep_gemm.pack_split_route_cfg(hosts, 2, 0, max_splits)
+
+
+def test_split_dispatch_default_schema():
+    cfg, splits = torch.ops.deep_gemm.fp8_fp4_mega_moe_inference.default._schema.arguments[-2:]
+    assert cfg.name == 'split_route_cfg' and cfg.has_default_value() and cfg.default_value is None
+    assert splits.name == 'max_splits' and splits.default_value == 0
+
+
+def test_split_dispatch_invalid_config():
+    if not torch.cuda.is_available():
+        pytest.skip('The native operator is registered for CUDA only')
+    device = torch.device('cuda', int(os.getenv('LOCAL_RANK', '0')))
+    hosts = torch.stack((torch.arange(63), torch.full((63,), -1)), dim=1)
+    cpu_cfg = deep_gemm.pack_split_route_cfg(hosts, 2, 0, 1)
+    cfg = cpu_cfg.to(device)
+
+    # Check the native boundary directly. Invalid configs must fail before
+    # inspecting weights or dereferencing the symmetric buffer pointers.
+    empty = torch.empty(0, device=device)
+
+    def reject(table, splits, message):
+        with pytest.raises(RuntimeError, match=message):
+            torch.ops.deep_gemm.fp8_fp4_mega_moe_inference(
+                empty, empty, empty, empty, empty, None, None, None, None, None,
+                empty, [0, 0], 0, 1920, 64, 1, [1, 1, 32], 'swiglu', None, True,
+                None, None, 1.0, 0.0, split_route_cfg=table, max_splits=splits)
+
+    reject(cpu_cfg, 1, 'is_cuda')
+    reject(cfg.float(), 1, 'scalar_type')
+    reject(cfg.repeat_interleave(2)[::2], 1, 'is_contiguous')
+    reject(cfg.unsqueeze(1), 1, 'dim')
+    reject(cfg[:-1], 1, 'size')
+    reject(torch.cat((cfg, cfg[:1])), 1, 'size')
+    reject(None, 1, 'max_splits')
+    reject(cfg, 0, 'max_splits')
+    reject(cfg, -1, 'max_splits')
+    reject(cfg, 17, 'max_splits')
+    if torch.cuda.device_count() > 1:
+        other = torch.device('cuda', (device.index + 1) % torch.cuda.device_count())
+        reject(torch.empty_like(cfg, device=other), 1, 'device')
 
 
 def import_baseline():
@@ -121,9 +181,124 @@ def _fp32_combine_reference(x: torch.Tensor, handle, shared: Optional[torch.Tens
     return combined
 
 
+def _split_counts(counts, hosts, num_experts, block_m):
+    width = num_experts // len(counts)
+    out = counts.new_zeros((len(counts), num_experts))
+    singles = hosts[:, 1] < 0
+    out[:, hosts[singles, 0]] = counts[:, singles]
+    # Seed with half the tokens, then recompute each pair's background twice.
+    for sweep in range(3):
+        for e in (~singles).nonzero().flatten().tolist():
+            p0, p1 = hosts[e].tolist()
+            c = counts[:, e]
+            if not (n := c.sum().item()):
+                continue
+            q = (n + 1) // 2
+            if sweep:
+                out[:, [p0, p1]] = 0
+                tiles = (out.sum(0) + block_m - 1) // block_m
+                load = tiles.view(-1, width).sum(1).tolist()
+                delta = load[p1 // width] - load[p0 // width]
+                h = (n + block_m - 1) // block_m
+                a = min(range(h + 1), key=lambda i: (abs(2 * i - h - delta), -i))
+                cuts = range(max(0, n - (h - a) * block_m), min(n, a * block_m) + 1)
+                q = min(cuts, key=lambda i: (abs(2 * i - n - block_m * delta), -i))
+            prefix = c.cumsum(0)
+            out[:, p0] = prefix * q // n - (prefix - c) * q // n
+            out[:, p1] = c - out[:, p0]
+    return out
+
+
+def test_split_sweeps():
+    # On the second sweep, the first edge's left quota rises from 1 to 65.
+    hosts = torch.tensor([[0, 3], [1, 4], [2, -1]])
+    counts = torch.tensor([[64, 127, 1], [65, 0, 0]])
+    assert _split_counts(counts, hosts, 6, 128).tolist() == [[32, 0, 1, 32, 127, 0], [33, 0, 0, 32, 0, 0]]
+
+
+def test_split_dispatch():
+    """Run with torchrun --nproc-per-node=8 -m pytest tests/test_mega_moe_inference.py -k split_dispatch."""
+    rank = int(os.getenv('LOCAL_RANK', '0'))
+    if (os.getenv('CUDA_VISIBLE_DEVICES') == '' or os.getenv('LOCAL_WORLD_SIZE') != '8'
+            or os.getenv('WORLD_SIZE') != '8' or 'B200' not in torch.cuda.get_device_name(rank)):
+        pytest.skip('Requires torchrun on 8 B200s')
+    torch.cuda.set_device(rank)
+    dist.init_process_group('nccl')
+    torch.manual_seed(rank)
+    t = 8192
+    buffer = deep_gemm.get_symm_buffer_for_mega_moe_inference(dist.group.WORLD, 400, t, 6, 5120, 2304)
+
+    def weights_fp4(n, k):
+        w = torch.randint(-128, 128, (50, n, k // 2), device='cuda', dtype=torch.int8)
+        sf = torch.full((50, n, k // 32), 0.125, device='cuda')
+        return w, deep_gemm.transform_sf_into_required_layout(sf, n, k, (1, 32), 50)
+
+    weights = deep_gemm.transform_weights_for_mega_moe_inference(weights_fp4(4608, 5120), weights_fp4(5120, 2304))
+    y = torch.empty((t, 5120), dtype=torch.bfloat16, device='cuda')
+    buffer.x[:t], buffer.x_sf[:t], _ = _cast_fp8_for_mega_moe_inference(torch.randn_like(y))
+    gates = torch.rand((t, 6), device='cuda')
+    buffer.topk_weights[:t].copy_(gates)
+    ids = buffer.topk_idx[:t]
+    stats = torch.empty(50, dtype=torch.int32, device='cuda')
+    hosts = torch.stack((torch.arange(384), torch.full((384,), -1)), dim=1)
+    cfg = deep_gemm.pack_split_route_cfg(hosts, 8, rank, 16).to(buffer.x.device)
+
+    # K=0 control using the original native signature. The last physical slot
+    # on rank 7 (399) is outside the split path's logical expert range.
+    ids.fill_(-1)
+    ids[0, 0] = rank * 50 + 49
+    stats.zero_()
+    torch.ops.deep_gemm.fp8_fp4_mega_moe_inference(
+        y, *weights[0], *weights[1], None, None, None, None, stats,
+        buffer.buffer, buffer.handle.buffer_ptrs, rank, buffer.num_max_tokens_per_rank,
+        400, 6, [1, 1, 32], 'swiglu', 10.0, True, None, None, 1.0, 0.0)
+    assert stats.tolist() == [0] * 49 + [1]
+    assert ids[0, 0].item() == rank * 50 + 49
+
+    kwargs = {'activation_clamp': 10, 'split_route_cfg': cfg, 'max_splits': 16}
+    ids.fill_(-1)
+    deep_gemm.fp8_fp4_mega_moe(y, *weights, buffer, **kwargs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        deep_gemm.fp8_fp4_mega_moe(y, *weights, buffer, cumulative_local_expert_recv_stats=stats, **kwargs)
+
+    # Two hot singletons wrap the ring on both owners, one source is entirely idle.
+    logical = torch.tensor([0, 20, 360, 1, 50, 51]).repeat(8, t, 1)
+    token = torch.arange(8 * t).view(8, t)
+    logical[:, :, 3] += token % 15
+    logical[:, :, 4:] += token.unsqueeze(-1) % 299
+    logical[0] = -1
+    logical[1:, 0] = torch.tensor([-1, -2, 384, 1 << 32, -(1 << 32), 2**63 - 1])
+    for active, padded in ((0, False), (16, False), (5, False), (16, True)):
+        if padded:
+            logical.fill_(-1)
+        hosts[:, 1] = -1
+        hosts[:active, 1] = torch.arange(384, 384 + active)
+        cfg.copy_(deep_gemm.pack_split_route_cfg(hosts, 8, rank, 16))
+        ids.copy_(logical[rank])
+        stats.fill_(37)
+        graph.replay()
+        physical = ids.cpu()
+        assert torch.equal(buffer.topk_weights[:t], gates)
+        valid = (logical >= 0) & (logical < 384)
+        assert torch.equal(physical != -1, valid[rank])
+        live = torch.cat((torch.arange(384), torch.arange(active), torch.full((16 - active,), -1)))
+        assert torch.equal(live[physical[valid[rank]]], logical[rank][valid[rank]])
+        counts = torch.stack([torch.bincount(x[mask], minlength=384) for x, mask in zip(logical, valid)])
+        expected = _split_counts(counts, hosts, 400, 240)
+        assert torch.equal(torch.bincount(physical[physical >= 0], minlength=400), expected[rank])
+        assert torch.equal(stats.cpu(), 37 + expected.sum(0).view(8, 50)[rank])
+        # Replay the physical routes with ordinary dispatch.
+        ref = torch.empty_like(y)
+        deep_gemm.fp8_fp4_mega_moe(ref, *weights, buffer, activation_clamp=10)
+        assert torch.equal(y.view(torch.int16), ref.view(torch.int16))
+    buffer.destroy()
+    dist.destroy_process_group()
+
+
 # TODO: skip the test for SM90
 # noinspection PyUnboundLocalVariable,PyShadowingNames
-def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+def _run_test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     rank_idx, num_ranks, group = init_dist(local_rank, num_local_ranks)
     deep_gemm.use_deterministic_algorithms(True)
     torch.manual_seed(rank_idx)
@@ -569,8 +744,8 @@ if __name__ == '__main__':
 
     if args.local_rank_idx is not None:
         # Single-process mode: each process is launched separately (e.g. by NCU)
-        test(args.local_rank_idx, args.num_processes, args)
+        _run_test(args.local_rank_idx, args.num_processes, args)
     else:
         # Launch tests
         num_processes = args.num_processes
-        torch.multiprocessing.spawn(test, args=(num_processes, args), nprocs=num_processes)
+        torch.multiprocessing.spawn(_run_test, args=(num_processes, args), nprocs=num_processes)

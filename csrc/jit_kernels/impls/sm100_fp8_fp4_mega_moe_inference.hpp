@@ -37,7 +37,9 @@ static void sm100_fp8_fp4_mega_moe_inference(
     const float& activation_alpha, const float& activation_beta,
     const bool& fast_math,
     const std::optional<torch::stable::Tensor>& rms_weights,
-    const float& rms_eps
+    const float& rms_eps,
+    const std::optional<torch::stable::Tensor>& split_route_cfg,
+    const int& max_splits
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -57,7 +59,7 @@ static void sm100_fp8_fp4_mega_moe_inference(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens_for_block_m, num_topk, hidden, intermediate_hidden,
         num_ring_tokens, num_sf_ring_tokens,
-        MmaKind::MXFP8FP4);
+        MmaKind::MXFP8FP4, max_splits);
 
     // Make tensormap
     constexpr int kGranK = 32;
@@ -183,6 +185,9 @@ static void sm100_fp8_fp4_mega_moe_inference(
         cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->mutable_data_ptr<int>();
 
     const auto num_sms = get_num_sms_for_mega_moe_inference();
+    if (max_splits > 0)
+        DG_HOST_ASSERT(ceil_div<int64_t>(int64_t(num_max_tokens_per_rank) * num_topk,
+                                         num_sms * config.num_dispatch_threads) <= 4);
 
     // Compile
     const auto kernel = jit->compile("sm100_fp8_fp4_mega_moe_inference", std::format(R"(
@@ -212,7 +217,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {}, {},
-        {}, {}
+        {}, {}{}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -236,18 +241,26 @@ static void __instantiate_kernel() {{
         fast_math ? "true" : "false",
         rms_weights.has_value() ? "true" : "false",
         to_string(l1_weights.scalar_type()),
-        y.scalar_type() == torch::headeronly::ScalarType::Float ? "float" : "nv_bfloat16"));
+        y.scalar_type() == torch::headeronly::ScalarType::Float ? "float" : "nv_bfloat16",
+        max_splits > 0 ? std::format(", {}", max_splits) : ""));
 
     // Launch
-    jit->launch(
-        kernel, {
-            .num_smem_bytes = config.smem_size,
-            .grid_dim = dim3(num_sms, 1, 1),
-            .block_dim = dim3(config.num_dispatch_threads + config.num_non_epilogue_threads + config.num_epilogue_threads, 1, 1),
-            .cluster_dim = dim3(2, 1, 1),
-        },
-        y.mutable_data_ptr(),
-        cumulative_local_expert_recv_stats_ptr,
+    const deep_jit::CUDA::LaunchOptions options{
+        .num_smem_bytes = config.smem_size,
+        .grid_dim = dim3(num_sms, 1, 1),
+        .block_dim = dim3(config.num_dispatch_threads + config.num_non_epilogue_threads + config.num_epilogue_threads, 1, 1),
+        .cluster_dim = dim3(2, 1, 1),
+    };
+    const auto launch = [&](const auto&... args) {
+        if (max_splits > 0) {
+            const layout::inference::SplitDispatchArgs split{
+                cumulative_local_expert_recv_stats_ptr, static_cast<const uint32_t*>(split_route_cfg->const_data_ptr())};
+            jit->launch(kernel, options, y.mutable_data_ptr(), split, args...);
+        } else {
+            jit->launch(kernel, options, y.mutable_data_ptr(), cumulative_local_expert_recv_stats_ptr, args...);
+        }
+    };
+    launch(
         num_tokens,
         layout::SymBuffer<>(sym_buffer_ptrs, rank_idx),
         tensor_map_l1_acts,

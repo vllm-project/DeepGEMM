@@ -140,6 +140,41 @@ def transform_weights_for_mega_moe_inference(
     return l1_transformed, l2_transformed
 
 
+def pack_split_route_cfg(
+    logical_to_physical: torch.Tensor, num_ranks: int, rank_idx: int, max_splits: int
+) -> torch.Tensor:
+    """Pack a CPU [logical experts, 2] table of physical IDs (-1 for no replica).
+
+    ``deep_gemm.pack_split_route_cfg`` returns a contiguous CPU int32 vector
+    of length ``num_physical_experts + 2``, including this rank's singleton mask.
+    Copy it to ``sym_buffer.x.device`` before launching split dispatch.
+    """
+    if not 1 <= max_splits <= min(16, len(logical_to_physical)):
+        raise ValueError('max_splits must be in [1, 16] and cannot exceed the number of logical experts')
+    num_experts = len(logical_to_physical) + max_splits
+    width, remainder = divmod(num_experts, num_ranks)
+    assert not remainder and width <= 64 and num_experts <= 511
+    routes, pairs, masks = [], [], [0, 0]
+    holes = set(range(num_experts))
+    for p0, p1 in logical_to_physical.tolist():
+        holes.remove(p0)
+        if p1 == -1:
+            routes.append(p0 | (p0 << 9))
+            rank, slot = divmod(p0, width)
+            if rank == rank_idx:
+                masks[slot // 32] |= 1 << (slot % 32)
+        else:
+            assert p0 // width != p1 // width
+            holes.remove(p1)
+            left, right = sorted((p0, p1))
+            pairs.append(left | (right << 9))
+            routes.append(pairs[-1] | (len(pairs) << 18))
+
+    pairs.extend(hole | (511 << 9) for hole in sorted(holes))
+    assert len(pairs) == max_splits
+    return torch.tensor(routes + pairs + masks, device='cpu', dtype=torch.uint32).view(torch.int32)
+
+
 def fp8_fp4_mega_moe_inference(
     y: torch.Tensor,
     l1_weights: Tuple[torch.Tensor, torch.Tensor],
@@ -156,7 +191,10 @@ def fp8_fp4_mega_moe_inference(
     rms_eps: Optional[float] = None,
     activation_alpha: float = 1.0,
     activation_beta: float = 0.0,
-    num_tokens_for_block_m: Optional[int] = None
+    num_tokens_for_block_m: int | None = None,
+    *,
+    split_route_cfg: torch.Tensor | None = None,
+    max_splits: int = 0
 ) -> None:
     """Run fused Mega MoE inference with optional RMSNorm.
 
@@ -175,6 +213,13 @@ def fp8_fp4_mega_moe_inference(
 
     ``activation`` is ``swiglu`` (``gate * sigmoid(alpha * gate) * (up + beta)``), ``swiglustep``
     (SwiGLU with the clamp applied after SiLU, no shared experts) or ``situ``.
+
+    Omit both split arguments for ordinary physical routing (``max_splits=0``).
+    For ``1 <= max_splits <= 16``, pass a contiguous int32 vector from
+    ``deep_gemm.pack_split_route_cfg(...).to(sym_buffer.x.device)`` and stage
+    distinct logical IDs per token (-1 for padding) on every launch.
+    Dispatch replaces them with physical IDs in ``sym_buffer.topk_idx``.
+    Optional receive stats accumulate counts per local physical slot.
     """
     _validate_activation(activation)
     _C.fp8_fp4_mega_moe_inference(
@@ -190,7 +235,7 @@ def fp8_fp4_mega_moe_inference(
         activation, activation_clamp,
         fast_math, rms_weights, rms_eps,
         activation_alpha, activation_beta,
-        num_tokens_for_block_m
+        num_tokens_for_block_m, split_route_cfg, max_splits
     )
 
 

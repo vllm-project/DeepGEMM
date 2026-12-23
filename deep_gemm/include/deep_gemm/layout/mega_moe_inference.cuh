@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <type_traits>
 #include <cuda.h>
 #include <cute/numeric/math.hpp>
 
@@ -17,6 +18,13 @@ static constexpr int kCandidateBlockM[kNumCandidateBlockMs] = {16, 32, 64, 128, 
 static constexpr int kMaxCandidateBlockM = 240;
 static constexpr int kMinCandidateBlockM = 16;
 static constexpr int kLCMCandidateBlockM = 1920;
+
+// Replaces the stats pointer in the split specialization only.
+struct SplitDispatchArgs {
+    int* stats;
+    const uint32_t* cfg;
+};
+static_assert(sizeof(SplitDispatchArgs) == 16 and std::is_trivially_copyable_v<SplitDispatchArgs>);
 
 // Full activation maps keep their original kernel arguments; only partial rows use this table.
 struct MegaMoEPartialActMaps {

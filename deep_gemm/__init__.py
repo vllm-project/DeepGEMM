@@ -94,6 +94,7 @@ from .mega_moe import (
     fp8_fp4_mega_moe_inference,
     bf16_mega_moe_inference,
 )
+from .mega_moe.inference import pack_split_route_cfg as pack_split_route_cfg
 from .mega_moe.compat import *
 # Fork: the legacy names pick a kernel per call, see `AI/mega-moe-fork.md`
 from .mega_moe.ext import *

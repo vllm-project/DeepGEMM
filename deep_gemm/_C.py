@@ -471,6 +471,8 @@ def fp8_fp4_mega_moe_inference(
     activation_alpha=1.0,
     activation_beta=0.0,
     num_tokens_for_block_m=None,
+    split_route_cfg=None,
+    max_splits=0,
 ):
     return _torch_ops.fp8_fp4_mega_moe_inference(
         y,
@@ -498,6 +500,8 @@ def fp8_fp4_mega_moe_inference(
         activation_alpha,
         activation_beta,
         num_tokens_for_block_m,
+        split_route_cfg,
+        max_splits,
     )
 
 
