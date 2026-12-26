@@ -520,6 +520,7 @@ def fp8_fp4_mega_moe_ext(
     sym_buffer, sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank, num_experts, num_topk, recipe,
     activation, activation_clamp, fast_math, activation_alpha, activation_beta, rms_weights, rms_eps,
     post_expert_norm_scales, post_expert_norm_eps, x_bf16, weight_layout='native', num_tokens_for_block_m=None,
+    overlap=False,
 ):
     def split_shared(weights):
         if isinstance(weights, tuple):
@@ -531,7 +532,7 @@ def fp8_fp4_mega_moe_ext(
         cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank,
         num_experts, num_topk, list(recipe), activation, activation_clamp, fast_math, activation_alpha,
         activation_beta, rms_weights, rms_eps, post_expert_norm_scales, post_expert_norm_eps, x_bf16, weight_layout,
-        num_tokens_for_block_m)
+        num_tokens_for_block_m, overlap)
 
 
 # SM90 uses its own buffer layout (see `AI/mega-moe-fork.md`).

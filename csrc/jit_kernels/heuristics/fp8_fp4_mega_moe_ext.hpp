@@ -81,11 +81,18 @@ static MegaMoEInferenceConfig get_mega_moe_inference_config(
     const int& hidden, const int& intermediate_hidden,
     const int& num_ring_tokens,
     const int& num_sf_ring_tokens,
-    const MmaKind& mma_kind, const bool gated_activation) {
+    const MmaKind& mma_kind, const bool gated_activation, const bool skewed_routing) {
 
     // Block config
-    const auto [cluster_size, block_m, store_block_m, block_k, num_epilogue_threads] =
+    auto [cluster_size, block_m, store_block_m, block_k, num_epilogue_threads] =
         get_block_config_for_mega_moe_inference(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens, mma_kind);
+    if (skewed_routing) {
+        // Skewed routing favors larger tiles before the average expert fills one.
+        const int routes = num_tokens * num_topk;
+        block_m = routes <= 3 * num_experts_per_rank ? 16 : routes <= 16 * num_experts_per_rank ? 64 :
+                  routes <= 96 * num_experts_per_rank ? 128 : 192;
+        store_block_m = block_m == 16 ? 8 : block_m == 64 ? 16 : 32;
+    }
     DG_HOST_ASSERT(num_ring_tokens % block_m == 0);
     const int block_n = 128;
     const int load_block_m = block_m / 2;
@@ -104,6 +111,9 @@ static MegaMoEInferenceConfig get_mega_moe_inference_config(
     // Dispatch config
     auto [num_bytes_per_pull, num_pull_tokens] = mega_moe::get_pull_config(
         hidden * get_num_mma_elem_bytes(mma_kind));
+    // Publish rows without waiting for a full batch of peer loads.
+    if (skewed_routing and num_ranks > 1)
+        num_pull_tokens = 1;
     // Fork: as before the inference rework, pull an FP8 token of at most 8 KiB in one chunk. Upstream's two chunks
     // for 6-8 KiB tokens slow top-8 dispatch as ranks grow (hidden 7168, intermediate 2048: 1.16x at 16 ranks, 1.2x at 32)
     if (mma_kind == MmaKind::MXFP8FP4 and num_pull_tokens == 1 and hidden <= 8192)

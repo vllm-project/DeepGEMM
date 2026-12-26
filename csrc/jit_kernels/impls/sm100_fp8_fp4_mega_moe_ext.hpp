@@ -42,7 +42,7 @@ static void sm100_fp8_fp4_mega_moe_ext(
     const bool& gated_activation,
     const void* post_expert_norm_scales,
     const float& post_expert_norm_eps,
-    const bool& use_trtllm_weights
+    const bool& use_trtllm_weights, const bool& overlap
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -59,15 +59,20 @@ static void sm100_fp8_fp4_mega_moe_ext(
     const bool use_situ = activation == "situ";
     const bool clamp_after_silu = activation == "swiglustep";
     DG_HOST_ASSERT(use_situ or clamp_after_silu or activation == "swiglu" or activation == "relu2");
-    const auto kernel_activation_clamp = (use_situ or not gated_activation) ? std::numeric_limits<float>::infinity() : activation_clamp;
+    const auto kernel_activation_clamp = use_situ ? std::numeric_limits<float>::infinity() : activation_clamp;
     DG_HOST_ASSERT(not use_situ or (activation_alpha > 0 and activation_beta >= 0));
+
+    const bool clamped_relu2 = not gated_activation and std::isfinite(activation_clamp);
+    const bool skewed_routing = clamped_relu2 and num_experts == 512 and num_shared_experts == 0 and
+        not rms_weights.has_value() and post_expert_norm_scales == nullptr and
+        (num_ranks == 1 or std::get<1>(mega_moe::get_pull_config(hidden)) > 1);
 
     // Heuristics: the tiles follow `num_tokens_for_block_m`, the kernel runs `num_tokens` rows
     const auto config = get_mega_moe_inference_config(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens_for_block_m, num_topk, hidden, intermediate_hidden,
         num_ring_tokens, num_sf_ring_tokens,
-        MmaKind::MXFP8FP4, gated_activation);
+        MmaKind::MXFP8FP4, gated_activation, skewed_routing);
     // L1 output tiles: gated activations halve `block_n`, and the swizzle with it (128B -> 64B)
     const int l1_out_block_n = config.block_n / l1_n_factor;
     const int l1_out_swizzle_mode = config.swizzle_acts_mode / l1_n_factor;
@@ -244,7 +249,22 @@ static void sm100_fp8_fp4_mega_moe_ext(
     if (cumulative_local_expert_recv_stats.has_value())
         cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->mutable_data_ptr<int>();
 
-    const auto num_sms = get_num_sms_for_mega_moe_inference();
+    const auto device_sms = get_num_sms_for_mega_moe_inference();
+    // Leave a third of the clusters for the concurrent mixer.
+    const int kOverlapSMs = device_sms / 12 * 4;
+    // Keep the original buffer layout. A smaller grid can change the number of live ring slots.
+    const bool reduced_grid = overlap and clamped_relu2 and num_ranks > 1 and device_sms > kOverlapSMs and
+        (skewed_routing or config.block_m == 16) and num_ring_tokens >= layout::inference::get_num_max_pool_tokens(
+            num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
+    const auto num_sms = reduced_grid ? device_sms - kOverlapSMs : device_sms;
+
+    // Two rows per warp leave room for the block table without changing the shared memory budget.
+    const int num_routes = num_tokens * num_topk;
+    const int max_blocks = std::min(num_routes, num_experts + num_routes / config.block_m);
+    const int dispatch_warps = config.num_dispatch_threads / 32;
+    const int table_words = dispatch_warps * std::max(0, config.num_pull_tokens - 2) * config.num_bytes_per_pull / sizeof(uint32_t);
+    const bool local_dispatch = num_ranks == 1 and skewed_routing and
+        max_blocks <= num_ring_tokens / config.block_m and num_experts + dispatch_warps + 1 + max_blocks <= table_words;
 
     // Compile
     const auto kernel = jit->compile("sm100_fp8_fp4_mega_moe_ext", std::format(R"(
@@ -276,7 +296,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {},
         {}, {}, {},
-        {}
+        {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -304,7 +324,9 @@ static void __instantiate_kernel() {{
         to_string(l1_weights.scalar_type()),
         y.scalar_type() == torch::headeronly::ScalarType::Float ? "float" : "nv_bfloat16",
         shared_bf16 ? "cutlass::bfloat16_t" : "cutlass::float_e4m3_t",
-        use_trtllm_weights ? "true" : "false"));
+        use_trtllm_weights ? "true" : "false",
+        local_dispatch ? "true" : "false",
+        reduced_grid ? "true" : "false"));
 
     // Launch
     jit->launch(
@@ -313,6 +335,7 @@ static void __instantiate_kernel() {{
             .grid_dim = dim3(num_sms, 1, 1),
             .block_dim = dim3(config.num_dispatch_threads + config.num_non_epilogue_threads + config.num_epilogue_threads, 1, 1),
             .cluster_dim = dim3(2, 1, 1),
+            .cooperative = clamped_relu2,
         },
         y.mutable_data_ptr(),
         cumulative_local_expert_recv_stats_ptr,

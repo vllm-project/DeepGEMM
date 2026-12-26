@@ -122,6 +122,14 @@ CUTLASS_DEVICE void fence_acq_rel_cluster() {
     asm volatile("fence.acq_rel.cluster;" ::: "memory");
 }
 
+CUTLASS_DEVICE void fence_acq_rel_sys() {
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+}
+
+CUTLASS_DEVICE void fence_proxy_alias() {
+    asm volatile("fence.proxy.alias;" ::: "memory");
+}
+
 CUTLASS_DEVICE void fence_async_global() {
     asm volatile("fence.proxy.async.global;" ::: "memory");
 }
