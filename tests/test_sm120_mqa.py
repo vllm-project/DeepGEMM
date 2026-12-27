@@ -117,9 +117,21 @@ def test_metadata_prefix_visibility(batch, varlen):
 
 
 @test_filter(lambda: get_arch_major() == 12)
+@pytest.mark.parametrize('lengths', [[0, 1, 129, 0, 257, 64, 0], [0, 0, 0]])
+def test_four_row_metadata(lengths):
+    slots = 8
+    context = torch.tensor(lengths, dtype=torch.int32, device='cuda')[:, None]
+    context = (context + torch.arange(-3, 1, dtype=torch.int32, device='cuda')).clamp_min(0)
+    # Each sweep visits every request once, using its last row to count KV splits.
+    expected = metadata_reference(lengths + lengths, slots)
+    actual = deep_gemm.get_paged_mqa_logits_metadata(context, 64, slots)
+    assert actual.tolist() == expected
+
+
+@test_filter(lambda: get_arch_major() == 12)
 @pytest.mark.parametrize('page_kv', [32, 64])
 @pytest.mark.parametrize('heads', [16, 32, 64])
-@pytest.mark.parametrize('next_n,varlen', [(1, False), (2, False), (3, False), (1, True)])
+@pytest.mark.parametrize('next_n,varlen', [(1, False), (2, False), (3, False), (4, False), (1, True)])
 @pytest.mark.parametrize('head_dim', [32, 64, 128])
 def test_fp8_paged_mqa_page_geometry(page_kv, heads, next_n, varlen, head_dim):
     """Check native FP8 MMA with shuffled pages, padded strides and partial tails."""

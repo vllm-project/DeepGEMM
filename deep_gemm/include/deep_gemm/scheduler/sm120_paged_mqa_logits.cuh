@@ -115,22 +115,27 @@ void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t n
         const uint32_t pivot = kNumSMs - r;
         for (uint32_t sm_idx = lane_idx; sm_idx < kNumSMs; sm_idx += 32) {
             uint32_t seg_starts = sm_idx * q + (sm_idx > pivot ? sm_idx - pivot : 0);
+            // The fixed, explicit four-row route has two sweeps over the same
+            // length prefix sum. Each sweep schedules just one atom per request.
+            const bool two_sweeps = is_context_lens_2d && next_n == 4 && num_next_n_atoms == 2;
+            const uint32_t second = two_sweeps && seg_starts >= sum;
+            const uint32_t factor = two_sweeps ? 1u : num_next_n_atoms;
+            if (second)
+                seg_starts -= sum;
             uint32_t lo = 0, hi = batch_size;
             while (lo < hi) {
                 const uint32_t mid = (lo + hi) / 2;
-                const bool pred = prefix_sum[mid] * num_next_n_atoms <= seg_starts;
+                const bool pred = prefix_sum[mid] * factor <= seg_starts;
                 lo = pred ? mid + 1 : lo;
                 hi = pred ? hi : mid;
             }
-            // lo == batch_size when every context length is zero. Clamp before
-            // reading prefix_sum[q_idx]; the scheduler constructor separately
-            // guards empty ranges, so these entries produce no device work.
             const uint32_t q_idx = min(lo, batch_size - 1);
-            const uint32_t offset_in_q = (q_idx == 0 ? seg_starts : seg_starts - prefix_sum[q_idx - 1] * num_next_n_atoms);
-            const uint32_t num_segs_q = (q_idx == 0 ? prefix_sum[0] : prefix_sum[q_idx] - prefix_sum[q_idx - 1]);
-            const uint32_t atom_idx = num_segs_q > 0 ? offset_in_q / num_segs_q : 0;
-            const uint32_t kv_split_idx = num_segs_q > 0 ? offset_in_q % num_segs_q : 0;
-            const uint32_t q_atom_idx = q_idx * num_next_n_atoms + atom_idx;
+            const uint32_t prev = q_idx == 0 ? 0 : prefix_sum[q_idx - 1];
+            const uint32_t offset_in_q = seg_starts - prev * factor;
+            const uint32_t num_segs_q = prefix_sum[q_idx] - prev;
+            const uint32_t atom_idx = !two_sweeps && num_segs_q > 0 ? offset_in_q / num_segs_q : 0;
+            const uint32_t kv_split_idx = offset_in_q - atom_idx * num_segs_q;
+            const uint32_t q_atom_idx = second * batch_size + q_idx * factor + atom_idx;
             __syncwarp();
 
             schedule_metadata[sm_idx * 2] = q_atom_idx;
@@ -156,6 +161,16 @@ template <uint32_t kNextN, bool kIsContextLens2D, bool kIsVarlen,
           uint32_t BLOCK_KV, uint32_t kNumBlocksPerSplit,
           uint32_t kNumNextNAtoms>
 struct SM120PagedMQALogitsScheduler : SM120IndicesStorage<kIsVarlen> {
+    static constexpr bool kTwoSweeps = !kIsVarlen && kIsContextLens2D && kNextN == 4 && kNumNextNAtoms == 2;
+
+    // All traversal and end comparisons use logical IDs. Only translate for
+    // context-length loads and the physical Q, KV, weights and output rows.
+    CUTLASS_DEVICE uint32_t physical_atom(uint32_t a) const {
+        if constexpr (kTwoSweeps)
+            return a < batch_size ? 2 * a : 2 * (a - batch_size) + 1;
+        return a;
+    }
+
     const uint32_t* context_lens;
     uint32_t batch_size;
 
@@ -202,7 +217,7 @@ struct SM120PagedMQALogitsScheduler : SM120IndicesStorage<kIsVarlen> {
             current_num_kv = math::ceil_div(ctx_len, BLOCK_KV);
         } else {
             current_advance = 1;
-            const uint32_t q_idx = q_atom_idx / kNumNextNAtoms;
+            const uint32_t q_idx = physical_atom(q_atom_idx) / kNumNextNAtoms;
             const auto lens_idx = (kIsContextLens2D ? q_idx * kNextN + kNextN - 1 : q_idx);
             current_num_kv = math::ceil_div(context_lens[lens_idx], BLOCK_KV);
         }
@@ -239,7 +254,7 @@ struct SM120PagedMQALogitsScheduler : SM120IndicesStorage<kIsVarlen> {
         if constexpr (kIsVarlen) {
             return true;
         } else {
-            return q_atom_idx % kNumNextNAtoms == 0;
+            return kTwoSweeps || q_atom_idx % kNumNextNAtoms == 0;
         }
     }
 
@@ -255,7 +270,7 @@ struct SM120PagedMQALogitsScheduler : SM120IndicesStorage<kIsVarlen> {
                 refresh_num_kv_and_advance(current_q_atom_idx);
         }
 
-        q_atom_idx = current_q_atom_idx;
+        q_atom_idx = physical_atom(current_q_atom_idx);
         kv_idx = current_kv_idx;
         num_kv = current_num_kv;
         last_advance = current_advance;
