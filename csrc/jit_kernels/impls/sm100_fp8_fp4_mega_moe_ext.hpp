@@ -266,8 +266,8 @@ static void sm100_fp8_fp4_mega_moe_ext(
     const bool local_dispatch = num_ranks == 1 and skewed_routing and
         max_blocks <= num_ring_tokens / config.block_m and num_experts + dispatch_warps + 1 + max_blocks <= table_words;
 
-    // Compile
-    const auto kernel = jit->compile("sm100_fp8_fp4_mega_moe_ext", std::format(R"(
+    // Keep the original specialization and warp control flow for all other activations.
+    const auto kernel = jit->compile("sm100_fp8_fp4_mega_moe_ext", std::format(R"({}
 #include <deep_gemm/impls/sm100_fp8_fp4_mega_moe_ext.cuh>
 
 using namespace deep_gemm;
@@ -296,10 +296,11 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {},
         {}, {}, {},
-        {}, {}, {}
+        {}{}
     >);
 }};
-)", num_max_tokens_per_rank,
+)", clamped_relu2 ? "#define DG_CLAMPED_RELU2" : "",
+        num_max_tokens_per_rank,
         hidden, intermediate_hidden,
         num_experts, num_shared_experts,
         num_topk,
@@ -325,8 +326,7 @@ static void __instantiate_kernel() {{
         y.scalar_type() == torch::headeronly::ScalarType::Float ? "float" : "nv_bfloat16",
         shared_bf16 ? "cutlass::bfloat16_t" : "cutlass::float_e4m3_t",
         use_trtllm_weights ? "true" : "false",
-        local_dispatch ? "true" : "false",
-        reduced_grid ? "true" : "false"));
+        clamped_relu2 ? std::format(", {}, {}", local_dispatch, reduced_grid) : ""));
 
     // Launch
     jit->launch(

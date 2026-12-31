@@ -47,15 +47,19 @@ CUTLASS_DEVICE float2 situ_tanh_f32x2(const float2& values) {
 
 template <float kClamp, bool kFastMath>
 CUTLASS_DEVICE nv_bfloat162 relu2(const float2& acc) {
-    auto x = __float22bfloat162_rn(acc);
-    if constexpr (kClamp != cute::numeric_limits<float>::infinity()) {
+    const auto x = __float22bfloat162_rn(acc);
+    if constexpr (kClamp == cute::numeric_limits<float>::infinity()) {
+        const auto rounded = __bfloat1622float2(x);
+        const float2 relu = {fmaxf(rounded.x, 0.0f), fmaxf(rounded.y, 0.0f)};
+        return __float22bfloat162_rn(__fmul2_rn(relu, relu));
+    } else {
         const auto clamp = [](float v) {
             return kClamp * (kFastMath ? cutlass::fast_tanh(v / kClamp) : tanhf(v / kClamp));
         };
-        x = __float22bfloat162_rn({clamp(x.x), clamp(x.y)});
+        const auto clamped = __float22bfloat162_rn({clamp(x.x), clamp(x.y)});
+        const auto relu = __hmax2(clamped, __float2bfloat162_rn(0.0f));
+        return __hmul2(relu, relu);
     }
-    const auto relu = __hmax2(x, __float2bfloat162_rn(0.0f));
-    return __hmul2(relu, relu);
 }
 
 // L1 activations, over the interleaved `gate` and `up` halves of the L1 output:
@@ -92,7 +96,10 @@ template <
     // FP8 (e4m3) shared experts read the dispatched FP8 tokens, BF16 ones (ReLU^2 only) the caller's BF16 tokens
     typename shared_dtype_t,
     // TRT-LLM MXFP4 ReLU^2 routed weights: both linears 32-row shuffled, block-swizzled SFs; shared ones stay native
-    bool kUseTrtllmWeights, bool kLocalDispatch, bool kReducedGrid,
+    bool kUseTrtllmWeights,
+#ifdef DG_CLAMPED_RELU2
+    bool kLocalDispatch, bool kReducedGrid,
+#endif
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * (kGatedActivation ? 2 : 1),
     uint32_t L1_SHAPE_K = kHidden,
@@ -148,6 +155,13 @@ sm100_fp8_fp4_mega_moe_ext_impl(
     constexpr bool kIsOutputFP32 = cute::is_same_v<output_dtype_t, float>;
     DG_STATIC_ASSERT(kIsOutputFP32 or cute::is_same_v<output_dtype_t, nv_bfloat16>, "Invalid output dtype");
 
+#ifdef DG_CLAMPED_RELU2
+    constexpr bool kClampedReLU2 = true;
+#else
+    constexpr bool kClampedReLU2 = false;
+    constexpr bool kLocalDispatch = false, kReducedGrid = false;
+#endif
+
     // A reduced grid need not give both locality domains the same number of cluster leaders.
     constexpr uint32_t kNumLocalityDomains = not kReducedGrid and
         L1_SHAPE_N % (BLOCK_N * 2 * kNumDeviceLocalityDomains) == 0 and
@@ -169,16 +183,17 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                      "SiTU has no activation clamp");
     DG_STATIC_ASSERT(not kUseSiTU or kActivationAlpha > 0.0f, "SiTU activation alpha must be positive");
     DG_STATIC_ASSERT(not kUseSiTU or kActivationBeta >= 0.0f, "SiTU activation beta must be non-negative");
-    // Clamped ReLU² keeps routing weights out of the MXFP8 requantization before GEMM2.
-    constexpr bool kClampedReLU2 = not kGatedActivation and kActivationClamp != cute::numeric_limits<float>::infinity();
+    DG_STATIC_ASSERT(kClampedReLU2 == (not kGatedActivation and kActivationClamp != cute::numeric_limits<float>::infinity()),
+                     "Inconsistent ReLU^2 activation clamp");
     constexpr bool kDistributedClampedReLU2 = kClampedReLU2 and kNumRanks > 1;
+    // Apply routing weights after GEMM2 to keep them out of MXFP8 requantization.
     constexpr bool kWeightInCombine = kWithPostExpertNorm or kClampedReLU2;
 
-    // Full-size rings never reuse a slot within a launch.
+    // Clamped ReLU^2 skips slot waits when the ring holds the entire pool.
     constexpr bool kFitsInRing =
         kNumRingTokens >= layout::inference::get_num_max_pool_tokens(
             kNumRanks, kNumMaxTokensPerRank, kNumTopk, kNumExpertsPerRank);
-    constexpr bool kReuseSlots = not kLocalDispatch and not kFitsInRing;
+    constexpr bool kCheckRing = not kClampedReLU2 or (not kLocalDispatch and not kFitsInRing);
 
     // Thread indices
     const bool is_leader_cta = cute::block_rank_in_cluster() == 0;
@@ -426,13 +441,17 @@ sm100_fp8_fp4_mega_moe_ext_impl(
         phase ^= stage_idx == 0;
     };
 
-    // Named barriers also order plain accesses to the shared block table and packed scales.
+    // The local block table and packed scales need a compiler memory barrier too.
     const auto sync_threads = [](const uint32_t num_threads, const uint32_t barrier_idx) {
-        asm volatile("barrier.sync %0, %1;" :: "r"(barrier_idx), "r"(num_threads) : "memory");
+        if constexpr (kClampedReLU2)
+            asm volatile("barrier.sync %0, %1;" :: "r"(barrier_idx), "r"(num_threads) : "memory");
+        else
+            ptx::sync_aligned(num_threads, barrier_idx);
     };
 
     // Intra-SM Barrier indices
-    constexpr uint32_t kDispatchBarrierIdx = 1;
+    constexpr uint32_t kDispatchBarrierIdx = kClampedReLU2 ? 1 : 0;
+    constexpr uint32_t kDispatchWithEpilogueBarrierIdx = 1;
     constexpr uint32_t kEpilogueFullBarrierIdx = 2;
     constexpr uint32_t kEpilogueWGBarrierStartIdx = 3;
     constexpr uint32_t kRMSNormBarrierStartIdx = kEpilogueWGBarrierStartIdx + kNumEpilogueWarpgroups;
@@ -464,18 +483,136 @@ sm100_fp8_fp4_mega_moe_ext_impl(
     constexpr uint32_t kDispatchGridSyncIndex = 0;
     constexpr uint32_t kEpilogueGridSyncIndex = 1;
 
-    if (warp_idx >= kNumDispatchWarps and warp_idx < kNumDispatchWarps + kNumMMANonEpilogueWarps)
+    // Clamped ReLU^2 rejoins all warps before cleanup. Otherwise dispatch overlaps combine.
+    const auto finish_l2 = [&]() {
+        if constexpr (not kLocalDispatch)
+            cutlass::arch::fence_view_async_shared();
+        // L2 stores must be visible to combine before dispatch resets the workspace.
+        comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(
+            workspace, sm_idx, thread_idx, []() { __syncthreads(); });
+
+        // Both CTAs must finish reading tensor memory before the allocating warps free it.
+        if (warp_idx == 3)
+            Allocator().free(0, kNumTmemCols);
+
+        if constexpr (not kLocalDispatch) {
+            if (sm_idx == 0 and thread_idx < kNumRanks) {
+                // Peers may map the combine buffer at a different virtual address.
+                if constexpr (kDistributedClampedReLU2)
+                    asm volatile("fence.proxy.alias;" ::: "memory");
+                ptx::red_add_rel_sys(sym_buffer.map(workspace.get_combine_ready_count_ptr(sym_buffer.rank_idx), thread_idx), uint64_t(1));
+            }
+            __syncthreads();
+        }
+    };
+
+    const auto clean_workspace = [&]() {
+        DG_STATIC_ASSERT(kNumSMs > 1, "Invalid SM count");
+        if (sm_idx == 0) {
+            // SM 0: clear expert send count and schedule task counters
+            #pragma unroll
+            for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
+                *workspace.get_expert_send_count_ptr(i) = 0;
+            if (warp_idx == 0 and cute::elect_one_sync()) {
+                #pragma unroll
+                for (uint32_t i = 0; i < kNumDeviceLocalityDomains; ++ i) {
+                    workspace.get_l1_task_count_ptr()[i] = workspace.get_l2_task_count_ptr()[i] = 0;
+                    workspace.get_shared_l1_task_count_ptr()[i] = workspace.get_shared_l2_task_count_ptr()[i] = 0;
+                }
+            }
+            __syncwarp();
+            for (uint32_t i = thread_idx; i < workspace.num_shared_l2_pool_blocks; i += kNumDispatchThreads)
+                *workspace.get_shared_l2_full_count_ptr(i) = 0;
+            __syncwarp();
+        } else if constexpr (kLocalDispatch) {
+            const uint32_t num_blocks = *block_count;
+            for (uint32_t i = (sm_idx - 1) * kNumDispatchThreads + thread_idx; i < num_blocks;
+                 i += (kNumSMs - 1) * kNumDispatchThreads) {
+                *workspace.get_l1_full_count_ptr(i) = 0;
+                *workspace.get_l2_full_mask_ptr(i) = 0;
+            }
+        } else {
+            // Other SMs: clean blocks
+            for (uint32_t i = sm_idx - 1; i < kNumExpertsPerRank; i += kNumSMs - 1) {
+                // Expert token count (cached at fetch time) before clearing
+                const auto num_recv_tokens = scheduler.get_num_tokens(i);
+                const auto num_recv_m_blocks = math::ceil_div(num_recv_tokens, BLOCK_M);
+
+                // Compute expert pool block offset
+                const auto expert_pool_block_offset = scheduler.get_pool_block_offset(i);
+
+                // Wait read count ready
+                sync_threads(kNumDispatchThreads, kDispatchBarrierIdx);
+
+                // Clean expert token count, and add cumulative results
+                DG_STATIC_ASSERT(kNumDispatchWarps >= 2, "Not enough dispatch warps");
+                if (kClampedReLU2 ? thread_idx == 0 : warp_idx == 0) {
+                    *workspace.get_expert_recv_count_sum_ptr(i) = 0;
+                } else if (warp_idx == 1) {
+                    if (cute::elect_one_sync() and cumulative_local_expert_recv_stats != nullptr)
+                        ptx::red_add(cumulative_local_expert_recv_stats + i, static_cast<int>(num_recv_tokens));
+                    __syncwarp();
+                }
+
+                // In the clamped path only the first logical block clears a reused slot.
+                for (uint32_t j = thread_idx; j < num_recv_m_blocks; j += kNumDispatchThreads) {
+                    if (kClampedReLU2 and not kFitsInRing and expert_pool_block_offset + j >= kNumRingBlocks)
+                        break;
+                    *workspace.get_l1_full_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
+                    *workspace.get_l1_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
+                    *workspace.get_l2_full_mask_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
+                    *workspace.get_l2_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
+                }
+                __syncwarp();
+            }
+            // Clear used source slots and counts across dispatch warps
+            for (uint32_t pair_idx = (sm_idx - 1) * kNumDispatchWarps + warp_idx;
+                 pair_idx < kNumExperts; pair_idx += (kNumSMs - 1) * kNumDispatchWarps) {
+                const auto count_ptr = workspace.get_expert_recv_count_ptr(pair_idx % kNumRanks, pair_idx / kNumRanks);
+                // Empty experts skip the pull-side arrival wait
+                uint64_t count;
+                while (((count = ptx::ld_volatile(count_ptr)) >> 32) != 1);
+                const uint32_t num_source_tokens = static_cast<uint32_t>(count);
+                for (uint32_t source_idx = lane_idx; source_idx < num_source_tokens; source_idx += 32)
+                    *workspace.get_src_token_topk_idx_ptr(pair_idx / kNumRanks, pair_idx % kNumRanks, source_idx) = 0;
+                __syncwarp();
+                if (not kClampedReLU2 or cute::elect_one_sync())
+                    *count_ptr = 0;
+            }
+        }
+
+        if constexpr (not kLocalDispatch) {
+            // Wait for all ranks to finish cleaning
+            comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
+                                 kDispatchGridSyncIndex, kAfterWorkspaceCleanBarrierTag>(
+                workspace, sym_buffer, sm_idx, thread_idx,
+                [=]() { sync_threads(kNumDispatchThreads, kDispatchBarrierIdx); },
+                /* Before the NVLink barrier, there is a grid sync */ true,
+                /* At the end of kernel does not need to sync */ false
+            );
+        }
+    };
+
+    if (kClampedReLU2 and warp_idx >= kNumDispatchWarps and warp_idx < kNumDispatchWarps + kNumMMANonEpilogueWarps)
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
     if (kLocalDispatch and warp_idx >= kNumDispatchWarps)
         sync_threads(kNumThreads, kBlockTableBarrierIdx);
 
-    const auto wait_l1_empty = [&](const uint32_t pool_block_idx) {
+    const auto release_slot = [](uint32_t* ptr) {
+        if constexpr (kClampedReLU2)
+            ptx::red_add_rel(ptr, 1u);
+        else
+            ptx::red_add(ptr, 1u);
+    };
+    const auto wait_l1_empty = [&](const uint32_t pool_token_idx) {
+        const uint32_t pool_block_idx = pool_token_idx / BLOCK_M;
         const uint32_t target = (pool_block_idx / kNumRingBlocks) * (L1_SHAPE_N / BLOCK_N);
-        if (kReuseSlots and target > 0) {
+        if (kCheckRing and target > 0) {
             const auto empty_ptr = workspace.get_l1_empty_count_ptr(pool_block_idx % kNumRingBlocks);
             while (ptx::ld_acq(empty_ptr) < target);
-            ptx::fence_async_global();
+            if constexpr (kClampedReLU2)
+                ptx::fence_async_global();
         }
     };
 
@@ -556,17 +693,18 @@ sm100_fp8_fp4_mega_moe_ext_impl(
         // Even an empty rank must publish its zero counts.
         const uint32_t active_sms = kLocalDispatch ? count_sms :
             kDistributedClampedReLU2 ? cute::max(count_sms, 1u) : kNumSMs;
-        if (not single_warp and (kReplicateCounts or sm_idx < active_sms)) {
+        const bool active = not kClampedReLU2 or sm_idx < active_sms;
+        if (not single_warp and (kReplicateCounts or active)) {
             // Count experts' tokens
             read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
                atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
             });
             sync_threads(kNumDispatchThreads, kDispatchBarrierIdx);
         }
-        if (not kReplicateCounts and sm_idx < active_sms) {
+        if (not kReplicateCounts and active) {
             // Publish all input rows before any peer sees the count for its experts.
             if constexpr (kDistributedClampedReLU2)
-                ptx::fence_acq_rel_sys();
+                asm volatile("fence.acq_rel.sys;" ::: "memory");
             // Get SM offsets; the last SM publishes the expert's total count to its owner rank
             #pragma unroll
             for (uint32_t expert_idx = thread_idx; expert_idx < kNumExperts; expert_idx += kNumDispatchThreads) {
@@ -651,6 +789,8 @@ sm100_fp8_fp4_mega_moe_ext_impl(
             scheduler.fetch_expert_recv_count();
             if constexpr (kDistributedClampedReLU2)
                 ptx::fence_async_global();
+            if constexpr (not kClampedReLU2)
+                ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
         }
         const uint32_t num_blocks = kLocalDispatch ? *block_count : 0;
 
@@ -697,7 +837,7 @@ sm100_fp8_fp4_mega_moe_ext_impl(
 
             // Match the original single-token ring wait before issuing its chunks.
             if constexpr (kNumPullTokens == 1)
-                wait_l1_empty(stored_pool_token_idx / BLOCK_M);
+                wait_l1_empty(stored_pool_token_idx);
             const auto issue_pull = [&](const uint32_t chunk_idx, const uint32_t pull_token_idx, void* src_ptr) {
                 ptx::tma_load_1d(
                     pull_buffer.get_data_buffer(pull_token_idx).get_base_ptr(),
@@ -742,7 +882,7 @@ sm100_fp8_fp4_mega_moe_ext_impl(
 
             if constexpr (kNumPullTokens > 1) {
                 if (lane_idx < num_current_pull_tokens)
-                    wait_l1_empty(stored_pool_token_idx / BLOCK_M);
+                    wait_l1_empty(stored_pool_token_idx);
                 __syncwarp();
             }
 
@@ -973,7 +1113,15 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                     batched_pull();
             }
         }
+
+        if constexpr (not kClampedReLU2) {
+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+            clean_workspace();
+        }
     } else if (warp_idx == kNumDispatchWarps) {
+        if constexpr (not kClampedReLU2)
+            cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
+
         // GEMM TMA load warp for tokens with SFA
         task_info_t task_info;
         while (next_task(task_info)) {
@@ -1002,9 +1150,9 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                 const auto num_expected_tokens = BLOCK_M * (pool_block_idx / kNumRingBlocks + 1);
                 while (ptx::ld_acq(ptr) != num_expected_tokens);
                 ptx::fence_async_global();
-            } else if (task_info.block_phase == mega_moe::inference::BlockPhase::Linear2) {
+            } else if (kClampedReLU2 and task_info.block_phase == mega_moe::inference::BlockPhase::Linear2) {
                 // All previous L1 producers must flip their mask bits before L2 tests the next parity.
-                wait_l1_empty(pool_block_idx);
+                wait_l1_empty(pool_block_idx * BLOCK_M);
             } else if (task_info.block_phase == mega_moe::inference::BlockPhase::SharedLinear2) {
                 const auto ptr = workspace.get_shared_l2_full_count_ptr(block_idx);
                 const auto num_expected_blocks = SHARED_L2_SHAPE_K / L1_OUT_BLOCK_N;
@@ -1060,6 +1208,9 @@ sm100_fp8_fp4_mega_moe_ext_impl(
             }
         }
     } else if (warp_idx == kNumDispatchWarps + 1) {
+        if constexpr (not kClampedReLU2)
+            cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
+
         // GEMM TMA load warp for weights with SF
         task_info_t task_info;
         while (next_task(task_info)) {
@@ -1144,6 +1295,9 @@ sm100_fp8_fp4_mega_moe_ext_impl(
             }
         }
     } else if (warp_idx == kNumDispatchWarps + 2) {
+        if constexpr (not kClampedReLU2)
+            cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
+
         // GEMM MMA issue warp (only the leader CTA will run)
         if (is_leader_cta) {
             // Make instruction descriptor with block scaling
@@ -1303,6 +1457,9 @@ sm100_fp8_fp4_mega_moe_ext_impl(
             }
         }
     } else if (warp_idx == kNumDispatchWarps + 3) {
+        if constexpr (not kClampedReLU2)
+            cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
+
         if (not kLocalDispatch and is_leader_cta)
             scheduler.mainloop(num_tokens, sm_locality_domains);
     } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {
@@ -1339,6 +1496,9 @@ sm100_fp8_fp4_mega_moe_ext_impl(
         // Subtract one per peer; its completion notification adds one back
         if (not kLocalDispatch and sm_idx == 0 and epilogue_thread_idx < kNumRanks)
             ptx::red_add_rel_sys(workspace.get_combine_ready_count_ptr(epilogue_thread_idx), uint64_t(-1));
+
+        if constexpr (not kClampedReLU2)
+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Persistently schedule over blocks
         uint32_t current_iter_idx = 0;
@@ -1447,12 +1607,13 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                     ptx::red_add_rel(workspace.get_shared_l2_full_count_ptr(pool_block_idx), 1u);
                 __syncwarp();
             } else if (task_info.block_phase == mega_moe::inference::BlockPhase::Linear1 or task_info.block_phase == mega_moe::inference::BlockPhase::SharedLinear1) {
-                if (kReuseSlots and not task_info.is_shared() and pool_block_idx >= kNumRingBlocks) {
+                if (kCheckRing and not task_info.is_shared() and (not kClampedReLU2 or pool_block_idx >= kNumRingBlocks)) {
                     // Wait L2 block empty
                     const auto l2_empty_ptr = workspace.get_l2_empty_count_ptr(ring_block_idx);
                     const auto num_expected_blocks = (L2_SHAPE_N / BLOCK_N) * (pool_block_idx / kNumRingBlocks);
                     while (ptx::ld_acq(l2_empty_ptr) != num_expected_blocks);
-                    ptx::fence_async_global();
+                    if constexpr (kClampedReLU2)
+                        ptx::fence_async_global();
                 }
 
                 // Unified L1 epilogue: with `SM100_TMEM_LOAD_16dp256b1x/2x`, each thread holds rows `r + 8k` (`r = lane_idx / 4`,
@@ -1526,7 +1687,7 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                             #pragma unroll
                             for (uint32_t k = 0; k < kNumValuesPerThread; ++ k) {
                                 const auto squared = __bfloat1622float2(relu2<kActivationClamp, kFastMath>(fp32_values[k]));
-                                activation_values[i][k] = kWeightInCombine ? squared : __fmul2_rn(squared, weights);
+                                activation_values[i][k] = kClampedReLU2 ? squared : __fmul2_rn(squared, weights);
                             }
                         } else {
                             // Apply the activation, SwiGLU: gate * sigmoid(alpha * gate) * (up + beta),
@@ -1710,17 +1871,16 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                         L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx);
 
                         // Increment L1 empty count for this physical slot (one per N block)
-                        if constexpr (kReuseSlots)
-                            ptx::red_add_rel(workspace.get_l1_empty_count_ptr(ring_block_idx), 1u);
+                        if constexpr (kCheckRing)
+                            release_slot(workspace.get_l1_empty_count_ptr(ring_block_idx));
                     }
                 }
                 __syncwarp();
             } else {
                 // Increment L2 empty count for this physical slot (one per N block)
-                if (kReuseSlots and not task_info.is_shared()) {
+                if (kCheckRing and not task_info.is_shared()) {
                     if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
-                        ptx::red_add_rel(
-                            workspace.get_l2_empty_count_ptr(ring_block_idx), 1u);
+                        release_slot(workspace.get_l2_empty_count_ptr(ring_block_idx));
                     }
                     __syncwarp();
                 }
@@ -1869,119 +2029,26 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                 sync_threads(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
             }
         }
+
+        // Keep combine in the epilogue branch unless all warps must rejoin for cleanup.
+#ifdef DG_CLAMPED_RELU2
     }
 
-    if constexpr (not kLocalDispatch)
-        cutlass::arch::fence_view_async_shared();
-    // L2 stores must be visible to combine before dispatch resets the workspace.
-    comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(
-        workspace, sm_idx, thread_idx, []() { __syncthreads(); });
-
-    // Both CTAs must finish reading tensor memory before the allocating warps free it.
-    if (warp_idx == 3)
-        Allocator().free(0, kNumTmemCols);
-
-    if constexpr (not kLocalDispatch) {
-        if (sm_idx == 0 and thread_idx < kNumRanks) {
-            // Peers may map the combine buffer at a different virtual address.
-            if constexpr (kDistributedClampedReLU2)
-                ptx::fence_proxy_alias();
-            ptx::red_add_rel_sys(sym_buffer.map(workspace.get_combine_ready_count_ptr(sym_buffer.rank_idx), thread_idx), uint64_t(1));
-        }
-        __syncthreads();
-    }
+    finish_l2();
 
     if (warp_idx < kNumDispatchWarps) {
-        DG_STATIC_ASSERT(kNumSMs > 1, "Invalid SM count");
-        if (sm_idx == 0) {
-            // SM 0: clear expert send count and schedule task counters
-            #pragma unroll
-            for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
-                *workspace.get_expert_send_count_ptr(i) = 0;
-            if (warp_idx == 0 and cute::elect_one_sync()) {
-                #pragma unroll
-                for (uint32_t i = 0; i < kNumDeviceLocalityDomains; ++ i) {
-                    workspace.get_l1_task_count_ptr()[i] = workspace.get_l2_task_count_ptr()[i] = 0;
-                    workspace.get_shared_l1_task_count_ptr()[i] = workspace.get_shared_l2_task_count_ptr()[i] = 0;
-                }
-            }
-            __syncwarp();
-            for (uint32_t i = thread_idx; i < workspace.num_shared_l2_pool_blocks; i += kNumDispatchThreads)
-                *workspace.get_shared_l2_full_count_ptr(i) = 0;
-            __syncwarp();
-        } else if constexpr (kLocalDispatch) {
-            const uint32_t num_blocks = *block_count;
-            for (uint32_t i = (sm_idx - 1) * kNumDispatchThreads + thread_idx; i < num_blocks;
-                 i += (kNumSMs - 1) * kNumDispatchThreads) {
-                *workspace.get_l1_full_count_ptr(i) = 0;
-                *workspace.get_l2_full_mask_ptr(i) = 0;
-            }
-        } else {
-            // Other SMs: clean blocks
-            for (uint32_t i = sm_idx - 1; i < kNumExpertsPerRank; i += kNumSMs - 1) {
-                // Expert token count (cached at fetch time) before clearing
-                const auto num_recv_tokens = scheduler.get_num_tokens(i);
-                const auto num_recv_m_blocks = math::ceil_div(num_recv_tokens, BLOCK_M);
-
-                // Compute expert pool block offset
-                const auto expert_pool_block_offset = scheduler.get_pool_block_offset(i);
-
-                // Wait read count ready
-                sync_threads(kNumDispatchThreads, kDispatchBarrierIdx);
-
-                // Clean expert token count, and add cumulative results
-                DG_STATIC_ASSERT(kNumDispatchWarps >= 2, "Not enough dispatch warps");
-                if (thread_idx == 0) {
-                    *workspace.get_expert_recv_count_sum_ptr(i) = 0;
-                } else if (warp_idx == 1) {
-                    if (cute::elect_one_sync() and cumulative_local_expert_recv_stats != nullptr)
-                        ptx::red_add(cumulative_local_expert_recv_stats + i, static_cast<int>(num_recv_tokens));
-                    __syncwarp();
-                }
-
-                // Only the first block mapped to each ring slot clears its counters.
-                for (uint32_t j = thread_idx; j < num_recv_m_blocks; j += kNumDispatchThreads) {
-                    if (not kFitsInRing and expert_pool_block_offset + j >= kNumRingBlocks)
-                        break;
-                    *workspace.get_l1_full_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
-                    *workspace.get_l1_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
-                    *workspace.get_l2_full_mask_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
-                    *workspace.get_l2_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
-                }
-                __syncwarp();
-            }
-            // Clear used source slots and counts across dispatch warps
-            for (uint32_t pair_idx = (sm_idx - 1) * kNumDispatchWarps + warp_idx;
-                 pair_idx < kNumExperts; pair_idx += (kNumSMs - 1) * kNumDispatchWarps) {
-                const auto count_ptr = workspace.get_expert_recv_count_ptr(pair_idx % kNumRanks, pair_idx / kNumRanks);
-                // Empty experts skip the pull-side arrival wait
-                uint64_t count;
-                while (((count = ptx::ld_volatile(count_ptr)) >> 32) != 1);
-                const uint32_t num_source_tokens = static_cast<uint32_t>(count);
-                for (uint32_t source_idx = lane_idx; source_idx < num_source_tokens; source_idx += 32)
-                    *workspace.get_src_token_topk_idx_ptr(pair_idx / kNumRanks, pair_idx % kNumRanks, source_idx) = 0;
-                __syncwarp();
-                if (cute::elect_one_sync())
-                    *count_ptr = 0;
-            }
-        }
-
-        if constexpr (not kLocalDispatch) {
-            // Wait for all ranks to finish cleaning
-            comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
-                                 kDispatchGridSyncIndex, kAfterWorkspaceCleanBarrierTag>(
-                workspace, sym_buffer, sm_idx, thread_idx,
-                [=]() { sync_threads(kNumDispatchThreads, kDispatchBarrierIdx); },
-                /* Before the NVLink barrier, there is a grid sync */ true,
-                /* At the end of kernel does not need to sync */ false
-            );
-        }
+        clean_workspace();
     } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {
         // ptxas can spill post-norm combine values after the warps reconverge.
         if constexpr (kWithPostExpertNorm)
             cutlass::arch::warpgroup_reg_alloc<kNumEpilogueRegisters>();
         const auto epilogue_warp_idx = warp_idx - (kNumDispatchWarps + kNumMMANonEpilogueWarps);
         const auto epilogue_thread_idx = epilogue_warp_idx * 32 + lane_idx;
+#else
+        // Both CTAs must free tensor memory from the same logical warp.
+        if (epilogue_warp_idx == 0)
+            Allocator().free(0, kNumTmemCols);
+#endif
 
         // Combine: reduce top-k results and write back
         // NOTES: reuse shared memory from start up to the reduction storage
@@ -2022,6 +2089,21 @@ sm100_fp8_fp4_mega_moe_ext_impl(
 
         DG_STATIC_ASSERT(kNumRanks <= kNumEpilogueThreads, "Insufficient threads for combine readiness");
 
+        if constexpr (not kClampedReLU2) {
+            // All local L2 writes are done after this grid sync
+            comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(
+                workspace, sm_idx, epilogue_thread_idx,
+                [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
+            );
+
+            // Notify remote ranks; ordered before the cleanup barrier by the dispatch/epilogue sync below
+            if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
+                ptx::red_add_rel_sys(sym_buffer.map(workspace.get_combine_ready_count_ptr(sym_buffer.rank_idx), epilogue_thread_idx), uint64_t(1));
+
+            // Dispatch can clear the workspace after every epilogue warp has finished L2.
+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        }
+
         // Cache RMSNorm weights once as FP32 in shared memory for all epilogue warps
         if constexpr (kWithRMSNorm) {
             for (uint32_t i = epilogue_thread_idx; i < kHidden; i += kNumEpilogueThreads)
@@ -2039,7 +2121,7 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                                                epilogue_warp_idx % kNumWarpsPerCombineGroup;
         for (uint32_t token_chunk_idx = first_token_chunk_idx; token_chunk_idx < num_tokens * kNumChunks; token_chunk_idx += kNumCombineStride) {
             const uint32_t token_idx = token_chunk_idx / kNumChunks;
-            const uint32_t chunk_idx = token_chunk_idx % kNumChunks;
+            const uint32_t chunk_idx = (kClampedReLU2 ? token_chunk_idx : first_token_chunk_idx) % kNumChunks;
             const uint32_t chunk_byte_offset = chunk_idx * kNumChunkBytes;
 
             // Read top-k slot indices: each lane reads one slot, then broadcast via exchange
@@ -2104,15 +2186,17 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                         __syncwarp();
 
                         if constexpr (kWeightInCombine) {
-                            // NOTES: the shared slot (`kNumTopk`) carries weight 1
-                            float scale = slot_idx < kNumTopk ?
-                                buffer.input_topk_weights_buffer.get_base_ptr<float>()[token_idx * kNumTopk + slot_idx] : 1.0f;
+                            float sum = 0.0f;
                             if constexpr (kWithPostExpertNorm) {
                                 const auto partials = buffer.combine_norm_buffer.get_rank_buffer(slot_idx)
                                     .get_data_buffer(token_idx).template get_base_ptr<float>();
-                                const float sum = epilogue::post_expert_norm::reduce_sum_sq<kHidden>(partials, lane_idx);
-                                scale = epilogue::post_expert_norm::get_scale<kHidden>(sum, post_expert_norm_eps, scale);
+                                sum = epilogue::post_expert_norm::reduce_sum_sq<kHidden>(partials, lane_idx);
                             }
+                            // The shared slot carries weight 1.
+                            float scale = slot_idx < kNumTopk ?
+                                buffer.input_topk_weights_buffer.get_base_ptr<float>()[token_idx * kNumTopk + slot_idx] : 1.0f;
+                            if constexpr (kWithPostExpertNorm)
+                                scale = epilogue::post_expert_norm::get_scale<kHidden>(sum, post_expert_norm_eps, scale);
                             stage_scales[0] = i == 0 ? scale : stage_scales[0];
                             stage_scales[1] = i == 0 ? stage_scales[1] : scale;
                         }
@@ -2148,7 +2232,8 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                         }
                     }
                     cutlass::arch::fence_view_async_shared();
-                    __syncwarp();
+                    if constexpr (kClampedReLU2)
+                        __syncwarp();
                     combine_phase ^= load_stage_idx;
                     load_stage_idx ^= 1;
                 }
@@ -2175,7 +2260,10 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                     const auto rms_stage = shared_storage.reduction.sum_sq[rms_stage_idx];
                     if (cute::elect_one_sync())
                         ptx::st_shared(rms_stage + epilogue_warp_idx, total_sum_sq);
-                    sync_threads(64, kRMSNormBarrierStartIdx + epilogue_warp_idx / 2);
+                    if constexpr (kClampedReLU2)
+                        sync_threads(64, kRMSNormBarrierStartIdx + epilogue_warp_idx / 2);
+                    else
+                        ptx::sync_unaligned(64, kRMSNormBarrierStartIdx + epilogue_warp_idx / 2);
                     total_sum_sq += ptx::ld_shared(rms_stage + (epilogue_warp_idx ^ 1));
                     // The next token's barrier orders these reads before this bank is reused.
                     rms_stage_idx ^= 1;
