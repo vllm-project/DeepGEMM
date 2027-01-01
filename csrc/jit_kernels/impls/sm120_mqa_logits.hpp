@@ -360,16 +360,16 @@ using namespace deep_gemm;
 
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&sched::sm120_paged_mqa_logits_metadata<
-        {}, {}, {}, {}
+        {}, {}, {}
     >);
 }};
-)", args.aligned_batch_size, args.split_kv, args.num_sms,
+)", args.split_kv, args.num_sms,
     args.is_varlen ? "true" : "false"));
 
         // Launch
         jit->launch(
             kernel, args.options,
-            args.batch_size, args.next_n, args.is_context_lens_2d,
+            args.batch_size, args.aligned_batch_size, args.next_n, args.is_context_lens_2d,
             static_cast<uint32_t>(args.num_next_n_atoms), args.context_lens,
             args.indices, args.schedule_metadata
         );
