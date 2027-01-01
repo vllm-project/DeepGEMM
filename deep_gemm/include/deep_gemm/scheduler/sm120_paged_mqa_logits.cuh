@@ -49,27 +49,38 @@ void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t a
 
     // Compute num_segs and prefix sum
     uint32_t sum = 0;
-    #pragma unroll 16
-    for (uint32_t k = 0; k < aligned_batch_size / 32; ++ k) {
-        const uint32_t q_idx = k * 32 + lane_idx;
-        uint32_t context_len;
-        if constexpr (kIsVarlen) {
-            const auto varlen_atom_context_len = get_varlen_atom_context_len();
-            context_len = (q_idx < num_items ? varlen_atom_context_len[q_idx] : 0);
-        } else {
-            const uint32_t lens_idx = (is_context_lens_2d ? q_idx * next_n + next_n - 1 : q_idx);
-            context_len = (q_idx < batch_size ? context_lens[lens_idx] : 0);
-        }
-        uint32_t x = math::ceil_div(context_len, SPLIT_KV);
+    // Unroll even the tail groups so their independent loads can overlap.
+    // Each warp follows the same path, and no store exceeds the allocated rows.
+    auto scan = [&]<uint32_t N>(uint32_t base) {
         #pragma unroll
-        for (uint32_t offset = 1; offset < 32; offset <<= 1) {
-            const uint32_t y = __shfl_up_sync(0xffffffff, x, offset);
-            x += (lane_idx >= offset ? y : 0);
+        for (uint32_t k = 0; k < N; ++ k) {
+            const uint32_t q_idx = base + k * 32 + lane_idx;
+            uint32_t context_len;
+            if constexpr (kIsVarlen) {
+                const auto varlen_atom_context_len = get_varlen_atom_context_len();
+                context_len = (q_idx < num_items ? varlen_atom_context_len[q_idx] : 0);
+            } else {
+                const uint32_t lens_idx = (is_context_lens_2d ? q_idx * next_n + next_n - 1 : q_idx);
+                context_len = (q_idx < batch_size ? context_lens[lens_idx] : 0);
+            }
+            uint32_t x = math::ceil_div(context_len, SPLIT_KV);
+            #pragma unroll
+            for (uint32_t offset = 1; offset < 32; offset <<= 1) {
+                const uint32_t y = __shfl_up_sync(0xffffffff, x, offset);
+                x += (lane_idx >= offset ? y : 0);
+            }
+            x += sum;
+            prefix_sum[q_idx] = x;
+            sum = __shfl_sync(0xffffffff, x, 31);
         }
-        x += sum;
-        prefix_sum[k * 32 + lane_idx] = x;
-        sum = __shfl_sync(0xffffffff, x, 31);
-    }
+    };
+    uint32_t row = 0;
+    for (; row + 512 <= aligned_batch_size; row += 512)
+        scan.template operator()<16>(row);
+    if (aligned_batch_size & 256) { scan.template operator()<8>(row); row += 256; }
+    if (aligned_batch_size & 128) { scan.template operator()<4>(row); row += 128; }
+    if (aligned_batch_size & 64)  { scan.template operator()<2>(row); row += 64; }
+    if (aligned_batch_size & 32)  { scan.template operator()<1>(row); }
     __syncwarp();
 
     // SM work distribution
