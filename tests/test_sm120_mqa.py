@@ -6,9 +6,7 @@ import pytest
 import torch
 
 import deep_gemm
-from deep_gemm.testing import (
-    get_arch_major, test_filter
-)
+from deep_gemm.testing import get_arch_major, test_filter as arch_filter
 
 
 def metadata_reference(lengths, slots, indices=None):
@@ -51,7 +49,7 @@ def check_outputs(call, reference, valid):
         torch.testing.assert_close(captured[valid].double(), reference[valid], rtol=1e-5, atol=1e-5)
 
 
-@test_filter(lambda: get_arch_major() == 12)
+@arch_filter(lambda: get_arch_major() == 12)
 @pytest.mark.parametrize('head_dim', [32, 64, 128])
 @pytest.mark.parametrize('paged', [False, True])
 def test_fp8_mqa_logits_head_dimension_mapping(head_dim, paged):
@@ -87,7 +85,7 @@ def test_fp8_mqa_logits_head_dimension_mapping(head_dim, paged):
     check_outputs(call, reference, valid)
 
 
-@test_filter(lambda: get_arch_major() == 12)
+@arch_filter(lambda: get_arch_major() == 12)
 @pytest.mark.parametrize('batch', [33, 65])
 @pytest.mark.parametrize('varlen', [False, True])
 def test_metadata_prefix_visibility(batch, varlen):
@@ -116,7 +114,24 @@ def test_metadata_prefix_visibility(batch, varlen):
         assert torch.equal(captured, expected)
 
 
-@test_filter(lambda: get_arch_major() == 12)
+@arch_filter(lambda: get_arch_major() == 12)
+@pytest.mark.parametrize('slots', [32, 67])
+@pytest.mark.parametrize('varlen', [False, True])
+def test_metadata_runtime_batch_size(slots, varlen):
+    """Exercise the same scheduler across 32-row and 512-row scan boundaries."""
+    for batch in (1, 31, 32, 33, 511, 512, 513, 1025, 993, 65):
+        indices = [i // 2 for i in range(batch)] if varlen else None
+        indices_gpu = torch.tensor(indices, dtype=torch.int32, device='cuda') if varlen else None
+        # Repeated prefixes exercise upper-bound search, including a final partial SM group.
+        mixed = [(0, 0, 128, 129, 0, 257)[i % 6] for i in range(batch)]
+        for lengths in (mixed, [0] * batch, [0] * (batch - 1) + [1]):
+            context = torch.tensor(lengths, dtype=torch.int32, device='cuda').view(batch, 1)
+            actual = deep_gemm.get_paged_mqa_logits_metadata(context, 64, slots, indices=indices_gpu)
+            expected = metadata_reference(lengths, slots, indices)
+            assert actual.tolist() == expected, (batch, slots, varlen)
+
+
+@arch_filter(lambda: get_arch_major() == 12)
 @pytest.mark.parametrize('page_kv', [32, 64])
 @pytest.mark.parametrize('heads', [16, 32, 64])
 @pytest.mark.parametrize('next_n,varlen', [(1, False), (2, False), (3, False), (1, True)])
@@ -177,5 +192,7 @@ if __name__ == '__main__':
         for head_dim in (32, 64, 128):
             test_fp8_mqa_logits_head_dimension_mapping(head_dim, paged)
     for varlen in (False, True):
+        for slots in (32, 67):
+            test_metadata_runtime_batch_size(slots, varlen)
         for batch in (33, 65):
             test_metadata_prefix_visibility(batch, varlen)
