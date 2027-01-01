@@ -111,6 +111,9 @@ def _emu_gemm(a: torch.Tensor, sa: torch.Tensor, b: torch.Tensor, sb: torch.Tens
 
 def _apply_activation(l1_y: torch.Tensor, weights: torch.Tensor, args: argparse.Namespace) -> torch.Tensor:
     if args.activation == 'relu2':
+        if args.activation_clamp is not None:
+            limit = args.activation_clamp
+            l1_y = (limit * torch.tanh(l1_y / limit)).bfloat16().float()
         return l1_y.relu().square().bfloat16().float() * weights[:, None]
     # SwiGLU clamps the gate before SiLU, SwiGLU-step the SiLU output (with alpha 1 and beta 0)
     # SiTU is `alpha * tanh(gate / alpha) * sigmoid(gate) * up`, with `up` as `beta * tanh(up / beta)` if beta > 0, no clamp
@@ -203,6 +206,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         num_tokens = 0
     num_shared_experts = args.num_shared_experts
     is_relu2 = args.activation == 'relu2'
+    clamped_relu2 = is_relu2 and args.activation_clamp is not None
     shared_bf16 = args.shared_dtype == 'bf16'
     with_per_expert_norm = not is_bf16xbf16 and bool(args.post_expert_norm)
     is_fp8_ext = is_relu2 or with_per_expert_norm
@@ -407,7 +411,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         buffer.topk_idx[:num_tokens].copy_(topk_idx)
         buffer.topk_weights[:num_tokens].copy_(topk_weights)
 
-    def run_fused(weight_layout: str = args.weight_layout, with_block_m_hint: bool = True):
+    def run_fused(weight_layout: str = args.weight_layout, with_block_m_hint: bool = True, overlap: bool = False):
         cumulative_local_expert_recv_stats_fused.copy_(initial_cumulative_local_expert_recv_stats_fused)
         copy_inputs_to_buffer(with_block_m_hint)
 
@@ -435,6 +439,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             kernel_kwargs.update(post_expert_norm_scales=local_scales, post_expert_norm_eps=post_expert_norm_eps)
         if shared_bf16:
             kernel_kwargs.update(x_bf16=x_bf16)
+        if overlap:
+            kernel_kwargs.update(overlap=True)
         if num_tokens_for_block_m is not None and with_block_m_hint:
             kernel_kwargs.update(num_tokens_for_block_m=num_tokens_for_block_m)
         if num_shared_experts > 0:
@@ -470,8 +476,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         for i in range(num_experts_per_rank):
             tokens, slots = torch.where(all_topk_idx == rank_idx * num_experts_per_rank + i)
             if tokens.numel() > 0:
-                # With the post-expert norm, the combine weights the normalized outputs
-                weights = torch.ones_like(tokens, dtype=torch.float) if args.post_expert_norm else all_topk_weights[tokens, slots]
+                weights = (torch.ones_like(tokens, dtype=torch.float) if args.post_expert_norm or clamped_relu2
+                           else all_topk_weights[tokens, slots])
                 slot_y[tokens, slots] = expert(*(t[tokens] for t in all_x), ref_l1_weights[i], ref_l2_weights[i], weights)
         dist.all_reduce(slot_y, group=group)
         slot_y = slot_y[begin:begin + num_tokens].float()
@@ -480,6 +486,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         elif args.post_expert_norm:
             scaled = slot_y * post_expert_norm_gamma
             slot_y = scaled * torch.rsqrt(scaled.square().mean(dim=-1, keepdim=True) + post_expert_norm_eps) * topk_weights[..., None]
+        elif clamped_relu2:
+            slot_y *= topk_weights[..., None]
 
         # The combine: the shared expert, then the slots in top-k order, in FP32; RMSNorm normalizes the output-dtype sum
         y = torch.zeros((num_tokens, hidden), dtype=torch.float, device='cuda')
@@ -510,7 +518,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     dist_print(f' > Post-expert norm: {bool(args.post_expert_norm)}, weight layout: {args.weight_layout}', once_in_node=True)
     dist_print(f' > Tokens: {num_tokens}/{num_max_tokens_per_rank}', once_in_node=True)
     if num_tokens_for_block_m is not None:
-        dist_print(f' > BLOCK_M: {block_m} for the mean of {num_tokens_for_block_m} tokens per rank '
+        dist_print(f' > Reference BLOCK_M: {block_m} for the mean of {num_tokens_for_block_m} tokens per rank '
                    f'({num_block_m_changes.item()} rank(s) differ from their own count)', once_in_node=True)
     dist_print(f' > Hidden: {hidden}', once_in_node=True)
     dist_print(f' > Intermediate: {intermediate_hidden}', once_in_node=True)
@@ -526,6 +534,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         create_inputs()
         fused_y, fused_stats = (t.clone() for t in run_fused())
         assert torch.equal(run_fused()[0], fused_y), 'Relaunch is not bit-identical'
+        if clamped_relu2 and num_ranks > 1:
+            y, stats = run_fused(overlap=True)
+            assert torch.equal(y, fused_y) and torch.equal(stats, fused_stats), 'The overlap hint changes the result'
         if use_trtllm_weights:
             assert torch.equal(run_fused('native')[0], fused_y), 'TRT-LLM weights differ from native weights'
         if check_local_block_m:
@@ -580,7 +591,7 @@ if __name__ == '__main__':
     parser.add_argument('--intermediate-hidden', type=int, default=3072, help='Intermediate hidden size')
     parser.add_argument('--num-shared-experts', type=int, default=1, help='Number of shared experts (use 0 to disable)')
     parser.add_argument('--activation', type=str, default='swiglu', choices=('swiglu', 'swiglustep', 'situ', 'relu2'))
-    parser.add_argument('--activation-clamp', type=float, default=10, help='Clamp value for activation')
+    parser.add_argument('--activation-clamp', type=float, help='Clamp value for activation')
     parser.add_argument('--activation-alpha', type=float, default=1.0, help='SwiGLU: gate * sigmoid(alpha * gate); SiTU alpha')
     parser.add_argument('--activation-beta', type=float, default=0.0, help='SwiGLU: (up + beta); SiTU beta')
     parser.add_argument('--num-experts', type=int, default=384, help='Number of experts')
@@ -609,8 +620,8 @@ if __name__ == '__main__':
     parser.add_argument('--num-correctness-tests', type=int, default=None, help='Pressure test')
     parser.add_argument('--local-rank-idx', type=int, default=None, help='Run as single process with this local rank')
     args = parser.parse_args()
-    if args.activation == 'relu2':
-        args.activation_clamp = None
+    if args.activation != 'relu2' and args.activation_clamp is None:
+        args.activation_clamp = 10
 
     if args.local_rank_idx is not None:
         # Single-process mode: each process is launched separately

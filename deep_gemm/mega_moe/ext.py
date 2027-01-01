@@ -228,7 +228,8 @@ def fp8_fp4_mega_moe(
     post_expert_norm_scales: Optional[torch.Tensor] = None,
     post_expert_norm_eps: float = 0.0,
     x_bf16: Optional[torch.Tensor] = None,
-    weight_layout: str = "native"
+    weight_layout: str = "native",
+    overlap: bool = False
 ) -> None:
     """Launch the default kernel, or the SM100 extension for ReLU² and per-expert output RMSNorm.
 
@@ -238,12 +239,15 @@ def fp8_fp4_mega_moe(
 
     ``activation`` is ``swiglu`` (``gate * sigmoid(alpha * gate) * (up + beta)``), ``swiglustep``
     (SwiGLU with the clamp applied after SiLU, no shared experts), ``relu2`` (non-gated) or ``situ`` (SM100 only).
+    On SM100, ``relu2`` with ``activation_clamp=c`` rounds ``c * tanh(x / c)`` to BF16 before ReLU² and applies
+    routing weights after GEMM2 to keep them out of the MXFP8 requantization.
     The recipe defaults to ``(1, 1, 128)`` on SM90 and ``(1, 1, 32)`` elsewhere. Output RMSNorm (``rms_weights``) and
     FP32 ``y`` are SM100-only; per-expert ``post_expert_norm_scales`` is supported on SM100 and on SM90 (FP4 routed
     experts without shared experts, as is SM90 ``relu2``).
     ``num_tokens_for_block_m`` (default: this rank's tokens) picks BLOCK_M. A rank receives the tokens of every rank, so
     with uneven token counts pass one value on all ranks, e.g. the mean tokens per rank, and lay out the FP8 shared
     expert's input SF with ``get_block_m_for_mega_moe`` of that value.
+    ``overlap`` lets the SM100 extension leave SMs for another stream on small distributed clamped ReLU² batches.
     """
     validate_weight_layout(weight_layout)
     if getattr(sym_buffer, 'is_fp8_fp4_ext', False):
@@ -262,7 +266,7 @@ def fp8_fp4_mega_moe(
             sym_buffer.buffer, sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(), sym_buffer.num_max_tokens_per_rank,
             sym_buffer.num_experts, sym_buffer.num_topk, recipe or (1, 1, 32), activation, activation_clamp,
             fast_math, activation_alpha, activation_beta, rms_weights, rms_eps, post_expert_norm_scales,
-            post_expert_norm_eps, x_bf16, weight_layout, num_tokens_for_block_m)
+            post_expert_norm_eps, x_bf16, weight_layout, num_tokens_for_block_m, overlap)
     assert x_bf16 is None, 'Use an FP8/FP4 Mega MoE extension buffer'
     assert weight_layout == 'native', 'TRT-LLM weights need an FP8/FP4 Mega MoE extension buffer'
     if not _is_sm90(y.device):
