@@ -125,28 +125,41 @@ void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t a
         }
         const uint32_t q = total / kNumSMs, r = total % kNumSMs;
         const uint32_t pivot = kNumSMs - r;
-        for (uint32_t sm_idx = lane_idx; sm_idx < kNumSMs; sm_idx += 32) {
-            uint32_t seg_starts = sm_idx * q + (sm_idx > pivot ? sm_idx - pivot : 0);
-            uint32_t lo = 0, hi = batch_size;
-            while (lo < hi) {
-                const uint32_t mid = (lo + hi) / 2;
-                const bool pred = prefix_sum[mid] * num_next_n_atoms <= seg_starts;
-                lo = pred ? mid + 1 : lo;
-                hi = pred ? hi : mid;
+
+        // Search all SM partitions owned by a lane in parallel. Use the same
+        // descending powers of two across the warp to keep the loads independent.
+        constexpr uint32_t count = (kNumSMs + 31) / 32;
+        uint32_t starts[count], lower[count] = {};
+        #pragma unroll
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t sm = i * 32 + lane_idx;
+            starts[i] = sm * q + (sm > pivot ? sm - pivot : 0);
+        }
+        for (uint32_t step = 1u << (31 - __clz(batch_size)); step; step >>= 1) {
+            #pragma unroll
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t probe = lower[i] + step;
+                const uint32_t end = prefix_sum[min(probe, batch_size) - 1] * num_next_n_atoms;
+                if (probe <= batch_size && end <= starts[i])
+                    lower[i] = probe;
             }
-            // lo == batch_size when every context length is zero. Clamp before
-            // reading prefix_sum[q_idx]; the scheduler constructor separately
-            // guards empty ranges, so these entries produce no device work.
+        }
+        #pragma unroll
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t sm_idx = i * 32 + lane_idx;
+            const uint32_t seg_starts = starts[i];
+            const uint32_t lo = lower[i];
+            // Clamp the unused lanes of the last group before reading the prefix.
             const uint32_t q_idx = min(lo, batch_size - 1);
             const uint32_t offset_in_q = (q_idx == 0 ? seg_starts : seg_starts - prefix_sum[q_idx - 1] * num_next_n_atoms);
             const uint32_t num_segs_q = (q_idx == 0 ? prefix_sum[0] : prefix_sum[q_idx] - prefix_sum[q_idx - 1]);
             const uint32_t atom_idx = num_segs_q > 0 ? offset_in_q / num_segs_q : 0;
             const uint32_t kv_split_idx = num_segs_q > 0 ? offset_in_q % num_segs_q : 0;
             const uint32_t q_atom_idx = q_idx * num_next_n_atoms + atom_idx;
-            __syncwarp();
-
-            schedule_metadata[sm_idx * 2] = q_atom_idx;
-            schedule_metadata[sm_idx * 2 + 1] = kv_split_idx;
+            if (sm_idx < kNumSMs) {
+                schedule_metadata[sm_idx * 2] = q_atom_idx;
+                schedule_metadata[sm_idx * 2 + 1] = kv_split_idx;
+            }
         }
         if (lane_idx == 0) {
             schedule_metadata[kNumSMs * 2] = batch_size * num_next_n_atoms;
