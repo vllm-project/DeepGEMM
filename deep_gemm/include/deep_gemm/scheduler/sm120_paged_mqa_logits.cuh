@@ -6,13 +6,14 @@
 
 namespace deep_gemm::sched {
 
-template <uint32_t kAlignedBatchSize, uint32_t SPLIT_KV, uint32_t kNumSMs, bool kIsVarlen = false>
+// Pass the aligned row count at launch to share one kernel across batch sizes.
+template <uint32_t SPLIT_KV, uint32_t kNumSMs, bool kIsVarlen = false>
 CUTLASS_GLOBAL __launch_bounds__(32, 1)
-void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t next_n, const bool is_context_lens_2d,
+void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t aligned_batch_size,
+                                    const uint32_t next_n, const bool is_context_lens_2d,
                                     const uint32_t num_next_n_atoms,
                                     const uint32_t* context_lens, const uint32_t* indices,
                                     uint32_t* schedule_metadata) {
-    DG_STATIC_ASSERT(kAlignedBatchSize % 32 == 0, "Invalid aligned batch size");
     const uint32_t lane_idx = ptx::get_lane_idx();
 
     // Wait for primary kernel completion
@@ -20,9 +21,9 @@ void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t n
 
     extern __shared__ uint32_t smem_buffer[];
     const auto prefix_sum = smem_buffer;
-    const auto get_varlen_atom_token_start = [&]() { return prefix_sum + kAlignedBatchSize; };
-    const auto get_varlen_atom_context_len = [&]() { return prefix_sum + kAlignedBatchSize * 2; };
-    const auto get_varlen_num_atoms_shared = [&]() { return prefix_sum + kAlignedBatchSize * 3; };
+    const auto get_varlen_atom_token_start = [&]() { return prefix_sum + aligned_batch_size; };
+    const auto get_varlen_atom_context_len = [&]() { return prefix_sum + aligned_batch_size * 2; };
+    const auto get_varlen_num_atoms_shared = [&]() { return prefix_sum + aligned_batch_size * 3; };
     uint32_t num_items;
 
     if constexpr (kIsVarlen) {
@@ -48,27 +49,38 @@ void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t n
 
     // Compute num_segs and prefix sum
     uint32_t sum = 0;
-    #pragma unroll 16
-    for (uint32_t k = 0; k < kAlignedBatchSize / 32; ++ k) {
-        const uint32_t q_idx = k * 32 + lane_idx;
-        uint32_t context_len;
-        if constexpr (kIsVarlen) {
-            const auto varlen_atom_context_len = get_varlen_atom_context_len();
-            context_len = (q_idx < num_items ? varlen_atom_context_len[q_idx] : 0);
-        } else {
-            const uint32_t lens_idx = (is_context_lens_2d ? q_idx * next_n + next_n - 1 : q_idx);
-            context_len = (q_idx < batch_size ? context_lens[lens_idx] : 0);
-        }
-        uint32_t x = math::ceil_div(context_len, SPLIT_KV);
+    // Unroll even the tail groups so their independent loads can overlap.
+    // Each warp follows the same path, and no store exceeds the allocated rows.
+    auto scan = [&]<uint32_t N>(uint32_t base) {
         #pragma unroll
-        for (uint32_t offset = 1; offset < 32; offset <<= 1) {
-            const uint32_t y = __shfl_up_sync(0xffffffff, x, offset);
-            x += (lane_idx >= offset ? y : 0);
+        for (uint32_t k = 0; k < N; ++ k) {
+            const uint32_t q_idx = base + k * 32 + lane_idx;
+            uint32_t context_len;
+            if constexpr (kIsVarlen) {
+                const auto varlen_atom_context_len = get_varlen_atom_context_len();
+                context_len = (q_idx < num_items ? varlen_atom_context_len[q_idx] : 0);
+            } else {
+                const uint32_t lens_idx = (is_context_lens_2d ? q_idx * next_n + next_n - 1 : q_idx);
+                context_len = (q_idx < batch_size ? context_lens[lens_idx] : 0);
+            }
+            uint32_t x = math::ceil_div(context_len, SPLIT_KV);
+            #pragma unroll
+            for (uint32_t offset = 1; offset < 32; offset <<= 1) {
+                const uint32_t y = __shfl_up_sync(0xffffffff, x, offset);
+                x += (lane_idx >= offset ? y : 0);
+            }
+            x += sum;
+            prefix_sum[q_idx] = x;
+            sum = __shfl_sync(0xffffffff, x, 31);
         }
-        x += sum;
-        prefix_sum[k * 32 + lane_idx] = x;
-        sum = __shfl_sync(0xffffffff, x, 31);
-    }
+    };
+    uint32_t row = 0;
+    for (; row + 512 <= aligned_batch_size; row += 512)
+        scan.template operator()<16>(row);
+    if (aligned_batch_size & 256) { scan.template operator()<8>(row); row += 256; }
+    if (aligned_batch_size & 128) { scan.template operator()<4>(row); row += 128; }
+    if (aligned_batch_size & 64)  { scan.template operator()<2>(row); row += 64; }
+    if (aligned_batch_size & 32)  { scan.template operator()<1>(row); }
     __syncwarp();
 
     // SM work distribution
@@ -113,28 +125,41 @@ void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t n
         }
         const uint32_t q = total / kNumSMs, r = total % kNumSMs;
         const uint32_t pivot = kNumSMs - r;
-        for (uint32_t sm_idx = lane_idx; sm_idx < kNumSMs; sm_idx += 32) {
-            uint32_t seg_starts = sm_idx * q + (sm_idx > pivot ? sm_idx - pivot : 0);
-            uint32_t lo = 0, hi = batch_size;
-            while (lo < hi) {
-                const uint32_t mid = (lo + hi) / 2;
-                const bool pred = prefix_sum[mid] * num_next_n_atoms <= seg_starts;
-                lo = pred ? mid + 1 : lo;
-                hi = pred ? hi : mid;
+
+        // Search all SM partitions owned by a lane in parallel. Use the same
+        // descending powers of two across the warp to keep the loads independent.
+        constexpr uint32_t count = (kNumSMs + 31) / 32;
+        uint32_t starts[count], lower[count] = {};
+        #pragma unroll
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t sm = i * 32 + lane_idx;
+            starts[i] = sm * q + (sm > pivot ? sm - pivot : 0);
+        }
+        for (uint32_t step = 1u << (31 - __clz(batch_size)); step; step >>= 1) {
+            #pragma unroll
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t probe = lower[i] + step;
+                const uint32_t end = prefix_sum[min(probe, batch_size) - 1] * num_next_n_atoms;
+                if (probe <= batch_size && end <= starts[i])
+                    lower[i] = probe;
             }
-            // lo == batch_size when every context length is zero. Clamp before
-            // reading prefix_sum[q_idx]; the scheduler constructor separately
-            // guards empty ranges, so these entries produce no device work.
+        }
+        #pragma unroll
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t sm_idx = i * 32 + lane_idx;
+            const uint32_t seg_starts = starts[i];
+            const uint32_t lo = lower[i];
+            // Clamp the unused lanes of the last group before reading the prefix.
             const uint32_t q_idx = min(lo, batch_size - 1);
             const uint32_t offset_in_q = (q_idx == 0 ? seg_starts : seg_starts - prefix_sum[q_idx - 1] * num_next_n_atoms);
             const uint32_t num_segs_q = (q_idx == 0 ? prefix_sum[0] : prefix_sum[q_idx] - prefix_sum[q_idx - 1]);
             const uint32_t atom_idx = num_segs_q > 0 ? offset_in_q / num_segs_q : 0;
             const uint32_t kv_split_idx = num_segs_q > 0 ? offset_in_q % num_segs_q : 0;
             const uint32_t q_atom_idx = q_idx * num_next_n_atoms + atom_idx;
-            __syncwarp();
-
-            schedule_metadata[sm_idx * 2] = q_atom_idx;
-            schedule_metadata[sm_idx * 2 + 1] = kv_split_idx;
+            if (sm_idx < kNumSMs) {
+                schedule_metadata[sm_idx * 2] = q_atom_idx;
+                schedule_metadata[sm_idx * 2 + 1] = kv_split_idx;
+            }
         }
         if (lane_idx == 0) {
             schedule_metadata[kNumSMs * 2] = batch_size * num_next_n_atoms;
